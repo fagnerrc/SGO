@@ -6,7 +6,7 @@
 // set_audit_finding_status() in 0030_audit_findings.sql.
 
 import { listCompanyProfiles } from "../lib/profiles";
-import { auditTask, getChecklist, listAuditFindings, listPendingAudits, setAuditFindingStatus } from "../lib/tasks";
+import { agendadaHasRealCronometro, auditTask, getChecklist, listAuditFindings, listPendingAudits, setAuditFindingStatus } from "../lib/tasks";
 import type { AuditFinding, AuditFindingStatus, ChecklistItem, Profile, Task } from "../lib/types";
 import { priorityBadge, riskBadge, statusBadge } from "./badges";
 import { openFormModal } from "./modal";
@@ -21,16 +21,16 @@ function formatSpentTime(ms: number): string {
   return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
-// Tarefa cronometrada and non-routine Tarefa agendada both have a real,
-// controllable Cronômetro now (see 0047_agendada_cronometro.sql), so
-// timer_total_ms is meaningful for either — only a routine-generated
-// task still has no real Cronômetro at all (never started, always 0),
-// where showing "Tempo gasto: 00:00:00" reads as if nothing was done.
-// That one case gets its own clearly-labeled "Esforço estimado" row
-// instead, matching how taskDetail.ts shows "Esforço" as its own field,
-// never as "Tempo gasto" — never mislabel an estimate as a measurement.
-function tempoOuEsforcoRow(task: { tipo: string; estimativa: number; timer_total_ms: number; routine_id: string | null }): [string, string] {
-  const hasRealCronometro = task.tipo === "Tarefa cronometrada" || (task.tipo === "Tarefa agendada" && !task.routine_id);
+// Tarefa cronometrada, and a non-routine Tarefa agendada created after
+// the Cronômetro feature shipped, both have real tracked time — see
+// agendadaHasRealCronometro() in lib/tasks.ts for why older Tarefa
+// agendada and every routine-generated task are excluded (no real
+// Cronômetro; timer_total_ms means nothing there). Those get their own
+// clearly-labeled "Esforço estimado" row instead, matching how
+// taskDetail.ts shows "Esforço" as its own field, never as "Tempo
+// gasto" — never mislabel an estimate as a measurement.
+function tempoOuEsforcoRow(task: { tipo: string; estimativa: number; timer_total_ms: number; routine_id: string | null; created_at: string }): [string, string] {
+  const hasRealCronometro = task.tipo === "Tarefa cronometrada" || agendadaHasRealCronometro(task);
   if (hasRealCronometro) return ["Tempo gasto", formatSpentTime(task.timer_total_ms)];
   return ["Esforço estimado", task.estimativa > 0 ? formatSpentTime(task.estimativa * 3600 * 1000) : "—"];
 }

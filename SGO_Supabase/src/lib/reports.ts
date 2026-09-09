@@ -5,6 +5,7 @@
 // listMyTasks() already returns the whole company's tasks (tasks_select
 // policy's is_privileged() clause), so there's no separate report query.
 
+import { agendadaHasRealCronometro } from "./tasks";
 import type { Profile, Task } from "./types";
 
 const TERMINAL_STATUSES = ["Concluída", "Auditada", "Cancelada"];
@@ -40,14 +41,13 @@ export interface ReportStats {
   trackedCount: number;
 }
 
-// "Tempo rastreado" means real Cronômetro time. Tarefa cronometrada and
-// non-routine Tarefa agendada both have one now (0047_agendada_
-// cronometro.sql), so timer_total_ms is real for either — only a
-// routine-generated task still never starts one (timer_total_ms stays a
-// flat 0), so it contributes nothing here. The esforço estimate has its
-// own column in the export; it never belongs under "tracked".
+// "Tempo rastreado" means real Cronômetro time — see
+// agendadaHasRealCronometro() in lib/tasks.ts for exactly which Tarefa
+// agendada tasks qualify (routine-generated and pre-feature ones don't;
+// their timer_total_ms means nothing). The esforço estimate has its own
+// column in the export; it never belongs under "tracked".
 function effectiveTrackedMs(task: Task): number {
-  const hasRealCronometro = task.tipo === "Tarefa cronometrada" || (task.tipo === "Tarefa agendada" && !task.routine_id);
+  const hasRealCronometro = task.tipo === "Tarefa cronometrada" || agendadaHasRealCronometro(task);
   return hasRealCronometro ? task.timer_total_ms : 0;
 }
 

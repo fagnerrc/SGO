@@ -12,6 +12,23 @@ function newOperationId(): string {
   return crypto.randomUUID();
 }
 
+// Tarefa agendada got a real, controllable Cronômetro (0047_agendada_
+// cronometro.sql) — but a task created before that shipped already had
+// timer_total_ms silently accumulating pure wall-clock time since
+// creation (the old, never-exposed auto-start behavior; not real
+// tracked work). Showing that number in the new interactive panel looks
+// exactly like a cronômetro that never stopped/won't pause right,
+// exactly as reported the day this shipped. So the cutover is by
+// creation date, permanently: anything from before this instant keeps
+// the old esforço-only display forever; only tasks created from here on
+// get the real Cronômetro. Never move this date once tasks exist on
+// either side of it.
+const AGENDADA_CRONOMETRO_CUTOFF_MS = new Date("2026-09-09T20:20:00Z").getTime();
+
+export function agendadaHasRealCronometro(task: { tipo: string; routine_id: string | null; created_at: string }): boolean {
+  return task.tipo === "Tarefa agendada" && !task.routine_id && new Date(task.created_at).getTime() >= AGENDADA_CRONOMETRO_CUTOFF_MS;
+}
+
 // "One running Cronômetro at a time, any number open" (0034): starting
 // or resuming a Tarefa cronometrada now auto-pauses whichever other one
 // was running, server-side, inside the same transaction — a real
@@ -49,7 +66,7 @@ export async function listOpenTimerTasks(profileId: string): Promise<Task[]> {
   // 0047_agendada_cronometro.sql) — excluded here client-side rather
   // than fighting PostgREST's or()/and() nesting syntax for what's a
   // cheap, small-per-person filter anyway.
-  const tasks = (data as Task[]).filter((t) => t.tipo === "Tarefa cronometrada" || !t.routine_id);
+  const tasks = (data as Task[]).filter((t) => t.tipo === "Tarefa cronometrada" || agendadaHasRealCronometro(t));
   return tasks.sort((a, b) => {
     if (a.timer_state === "running" && b.timer_state !== "running") return -1;
     if (b.timer_state === "running" && a.timer_state !== "running") return 1;

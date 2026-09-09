@@ -1,5 +1,6 @@
 import {
   addChecklistItem,
+  agendadaHasRealCronometro,
   cancelTask,
   completeTask,
   deleteTask,
@@ -90,9 +91,11 @@ export async function renderTaskDetail(root: HTMLElement, taskId: string, onBack
   const checklist = await getChecklist(taskId).catch(() => []);
 
   // Tarefa agendada gets a real, controllable Cronômetro too — except
-  // routine-generated tasks, which explicitly stay as they are (see
-  // 0047_agendada_cronometro.sql).
-  const isTimed = task.tipo === "Tarefa cronometrada" || (task.tipo === "Tarefa agendada" && !task.routine_id);
+  // routine-generated tasks (always) and anything created before the
+  // feature shipped (its timer_total_ms is contaminated with the old
+  // silent-since-creation elapsed time, not real tracked work) — see
+  // agendadaHasRealCronometro() in lib/tasks.ts.
+  const isTimed = task.tipo === "Tarefa cronometrada" || agendadaHasRealCronometro(task);
   const timerRunning = task.timer_state === "running";
 
   root.querySelector(".app-shell")!.innerHTML = `
