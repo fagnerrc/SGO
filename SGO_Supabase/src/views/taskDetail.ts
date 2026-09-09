@@ -89,7 +89,10 @@ export async function renderTaskDetail(root: HTMLElement, taskId: string, onBack
   }
   const checklist = await getChecklist(taskId).catch(() => []);
 
-  const isTimed = task.tipo === "Tarefa cronometrada";
+  // Tarefa agendada gets a real, controllable Cronômetro too — except
+  // routine-generated tasks, which explicitly stay as they are (see
+  // 0047_agendada_cronometro.sql).
+  const isTimed = task.tipo === "Tarefa cronometrada" || (task.tipo === "Tarefa agendada" && !task.routine_id);
   const timerRunning = task.timer_state === "running";
 
   root.querySelector(".app-shell")!.innerHTML = `

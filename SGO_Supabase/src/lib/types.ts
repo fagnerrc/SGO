@@ -120,6 +120,7 @@ export interface AuditFinding {
     concluido_em: string | null;
     created_at: string;
     evidencia: string;
+    routine_id: string | null;
   } | null;
 }
 

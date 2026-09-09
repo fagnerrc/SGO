@@ -40,18 +40,15 @@ export interface ReportStats {
   trackedCount: number;
 }
 
-// "Tempo rastreado" means real Cronômetro time — a Tarefa Agendada has
-// no Cronômetro at all, so its timer_total_ms is never actual work (it's
-// either a flat 0 for routine-generated tasks, or just the wall-clock
-// span the record happened to stay open for manually-created ones). An
-// earlier version of this substituted the task's esforço (estimativa)
-// in in either case, which reads fine in aggregate but is misleading per
-// task — a task genuinely finished in 20 minutes could show up as "40h
-// rastreadas" purely because its esforço estimate was set to 40h. The
-// esforço is already its own column in the export; it never belongs
-// under "tracked".
+// "Tempo rastreado" means real Cronômetro time. Tarefa cronometrada and
+// non-routine Tarefa agendada both have one now (0047_agendada_
+// cronometro.sql), so timer_total_ms is real for either — only a
+// routine-generated task still never starts one (timer_total_ms stays a
+// flat 0), so it contributes nothing here. The esforço estimate has its
+// own column in the export; it never belongs under "tracked".
 function effectiveTrackedMs(task: Task): number {
-  return task.tipo === "Tarefa cronometrada" ? task.timer_total_ms : 0;
+  const hasRealCronometro = task.tipo === "Tarefa cronometrada" || (task.tipo === "Tarefa agendada" && !task.routine_id);
+  return hasRealCronometro ? task.timer_total_ms : 0;
 }
 
 export function computeReportStats(tasks: Task[]): ReportStats {

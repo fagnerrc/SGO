@@ -21,21 +21,17 @@ function formatSpentTime(ms: number): string {
   return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
-// A Tarefa Agendada has no real Cronômetro — its timer_total_ms is
-// whatever wall-clock time happened to pass between creation and
-// conclusion (routine-generated ones never even start it, so it sits at
-// a flat 0), never actual work performed. A prior fix here tried to
-// paper over that by substituting the task's esforço (estimativa)
-// wherever "Tempo gasto" would otherwise read 0 or some multi-day
-// elapsed span — but that means a task genuinely finished in 20 minutes
-// can show "Tempo gasto: 40:00:00" whenever its esforço estimate is 40h,
-// which reads exactly like a cronômetro that never stopped. Labeling it
-// honestly instead: real elapsed time keeps the "Tempo gasto" label
-// (meaningful only for Tarefa cronometrada), and the esforço estimate
-// gets its own separate, clearly-named row — matching how taskDetail.ts
-// already shows "Esforço" as its own field, never as "Tempo gasto".
-function tempoOuEsforcoRow(task: { tipo: string; estimativa: number; timer_total_ms: number }): [string, string] {
-  if (task.tipo === "Tarefa cronometrada") return ["Tempo gasto", formatSpentTime(task.timer_total_ms)];
+// Tarefa cronometrada and non-routine Tarefa agendada both have a real,
+// controllable Cronômetro now (see 0047_agendada_cronometro.sql), so
+// timer_total_ms is meaningful for either — only a routine-generated
+// task still has no real Cronômetro at all (never started, always 0),
+// where showing "Tempo gasto: 00:00:00" reads as if nothing was done.
+// That one case gets its own clearly-labeled "Esforço estimado" row
+// instead, matching how taskDetail.ts shows "Esforço" as its own field,
+// never as "Tempo gasto" — never mislabel an estimate as a measurement.
+function tempoOuEsforcoRow(task: { tipo: string; estimativa: number; timer_total_ms: number; routine_id: string | null }): [string, string] {
+  const hasRealCronometro = task.tipo === "Tarefa cronometrada" || (task.tipo === "Tarefa agendada" && !task.routine_id);
+  if (hasRealCronometro) return ["Tempo gasto", formatSpentTime(task.timer_total_ms)];
   return ["Esforço estimado", task.estimativa > 0 ? formatSpentTime(task.estimativa * 3600 * 1000) : "—"];
 }
 

@@ -40,12 +40,16 @@ export async function listOpenTimerTasks(profileId: string): Promise<Task[]> {
     .from("tasks")
     .select("*")
     .eq("responsavel_id", profileId)
-    .eq("tipo", "Tarefa cronometrada")
+    .in("tipo", ["Tarefa cronometrada", "Tarefa agendada"])
     .not("status", "in", "(Concluída,Auditada,Cancelada)")
     .eq("excluido", false)
     .order("updated_at", { ascending: false });
   if (error) throwSupabaseError(error);
-  const tasks = data as Task[];
+  // Routine-generated Tarefa agendada keeps no real Cronômetro (see
+  // 0047_agendada_cronometro.sql) — excluded here client-side rather
+  // than fighting PostgREST's or()/and() nesting syntax for what's a
+  // cheap, small-per-person filter anyway.
+  const tasks = (data as Task[]).filter((t) => t.tipo === "Tarefa cronometrada" || !t.routine_id);
   return tasks.sort((a, b) => {
     if (a.timer_state === "running" && b.timer_state !== "running") return -1;
     if (b.timer_state === "running" && a.timer_state !== "running") return 1;
@@ -157,7 +161,7 @@ export async function listPendingAudits(): Promise<Task[]> {
 export async function listAuditFindings(): Promise<AuditFinding[]> {
   const { data, error } = await getClient()
     .from("audit_findings")
-    .select("*, tasks(code, titulo, descricao, tipo, status, responsavel_id, timer_total_ms, estimativa, prazo, data_inicio, concluido_em, created_at, evidencia)")
+    .select("*, tasks(code, titulo, descricao, tipo, status, responsavel_id, timer_total_ms, estimativa, prazo, data_inicio, concluido_em, created_at, evidencia, routine_id)")
     .order("criado_em", { ascending: false });
   if (error) throwSupabaseError(error);
   return data as AuditFinding[];
