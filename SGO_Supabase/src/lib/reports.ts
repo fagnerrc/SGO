@@ -40,14 +40,18 @@ export interface ReportStats {
   trackedCount: number;
 }
 
-// A Tarefa Agendada (routine-generated ones included) never runs a real
-// Cronômetro, so its timer_total_ms sits at 0 — counting that as "0h
-// tracked" understates real effort. Mirrors the same esforço substitution
-// taskDetail.ts and audit.ts already apply for this task type, so the
-// report agrees with what those screens show.
+// "Tempo rastreado" means real Cronômetro time — a Tarefa Agendada has
+// no Cronômetro at all, so its timer_total_ms is never actual work (it's
+// either a flat 0 for routine-generated tasks, or just the wall-clock
+// span the record happened to stay open for manually-created ones). An
+// earlier version of this substituted the task's esforço (estimativa)
+// in in either case, which reads fine in aggregate but is misleading per
+// task — a task genuinely finished in 20 minutes could show up as "40h
+// rastreadas" purely because its esforço estimate was set to 40h. The
+// esforço is already its own column in the export; it never belongs
+// under "tracked".
 function effectiveTrackedMs(task: Task): number {
-  if (task.tipo === "Tarefa agendada" && task.estimativa > 0) return task.estimativa * 3600000;
-  return task.timer_total_ms;
+  return task.tipo === "Tarefa cronometrada" ? task.timer_total_ms : 0;
 }
 
 export function computeReportStats(tasks: Task[]): ReportStats {

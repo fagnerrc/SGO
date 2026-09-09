@@ -21,17 +21,22 @@ function formatSpentTime(ms: number): string {
   return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
-// A Tarefa Agendada (which includes every routine-generated task — see
-// 0044_routine_tasks_look_normal.sql) never runs a real Cronômetro, so
-// its timer_total_ms sits at 0 forever. Showing "00:00:00" as "Tempo
-// gasto" reads as if nothing was done; taskDetail.ts already swaps in
-// the task's esforço (estimativa) for this exact reason (see its
-// formatEstimativa() usage) — mirrored here so the audit views agree.
-function formatTempoGasto(task: { tipo: string; estimativa: number; timer_total_ms: number }): string {
-  if (task.tipo === "Tarefa agendada" && task.estimativa > 0) {
-    return formatSpentTime(task.estimativa * 3600 * 1000);
-  }
-  return formatSpentTime(task.timer_total_ms);
+// A Tarefa Agendada has no real Cronômetro — its timer_total_ms is
+// whatever wall-clock time happened to pass between creation and
+// conclusion (routine-generated ones never even start it, so it sits at
+// a flat 0), never actual work performed. A prior fix here tried to
+// paper over that by substituting the task's esforço (estimativa)
+// wherever "Tempo gasto" would otherwise read 0 or some multi-day
+// elapsed span — but that means a task genuinely finished in 20 minutes
+// can show "Tempo gasto: 40:00:00" whenever its esforço estimate is 40h,
+// which reads exactly like a cronômetro that never stopped. Labeling it
+// honestly instead: real elapsed time keeps the "Tempo gasto" label
+// (meaningful only for Tarefa cronometrada), and the esforço estimate
+// gets its own separate, clearly-named row — matching how taskDetail.ts
+// already shows "Esforço" as its own field, never as "Tempo gasto".
+function tempoOuEsforcoRow(task: { tipo: string; estimativa: number; timer_total_ms: number }): [string, string] {
+  if (task.tipo === "Tarefa cronometrada") return ["Tempo gasto", formatSpentTime(task.timer_total_ms)];
+  return ["Esforço estimado", task.estimativa > 0 ? formatSpentTime(task.estimativa * 3600 * 1000) : "—"];
 }
 
 function formatChecklistForDisplay(items: ChecklistItem[]): string {
@@ -134,7 +139,7 @@ export async function renderAudit(root: HTMLElement): Promise<void> {
               <div class="audit-queue-meta">
                 <span>${escapeHtml(responsavel?.full_name ?? "—")}</span>
                 <span>${t.tipo === "Tarefa cronometrada" ? "Cronômetro" : "Agendada"}</span>
-                <span>Tempo gasto: ${formatTempoGasto(t)}</span>
+                <span>${tempoOuEsforcoRow(t).join(": ")}</span>
                 <span>${statusBadge(t.status)}</span>
                 <span>criada em ${new Date(t.created_at).toLocaleString("pt-BR")}</span>
                 <span class="approval-waiting-since">concluída em ${t.concluido_em ? new Date(t.concluido_em).toLocaleString("pt-BR") : "—"}</span>
@@ -168,7 +173,7 @@ export async function renderAudit(root: HTMLElement): Promise<void> {
         { name: "criado_em", label: "Criada em", type: "readonly", defaultValue: task ? new Date(task.created_at).toLocaleString("pt-BR") : "—" },
         { name: "prazo_original", label: "Prazo", type: "readonly", defaultValue: task?.prazo ? new Date(task.prazo).toLocaleString("pt-BR") : "—" },
         { name: "concluido_em", label: "Concluída em", type: "readonly", defaultValue: task?.concluido_em ? new Date(task.concluido_em).toLocaleString("pt-BR") : "—" },
-        { name: "tempo_gasto", label: "Tempo gasto", type: "readonly", defaultValue: task ? formatTempoGasto(task) : "—" },
+        { name: "tempo_gasto", label: task ? tempoOuEsforcoRow(task)[0] : "Tempo gasto", type: "readonly", defaultValue: task ? tempoOuEsforcoRow(task)[1] : "—" },
         { name: "checklist_display", label: "Checklist", type: "readonly", defaultValue: formatChecklistForDisplay(checklist) },
         { name: "evidencia_execucao", label: "Evidência de execução", type: "readonly", defaultValue: task?.evidencia || "Nenhuma evidência registrada." },
         {
@@ -303,7 +308,7 @@ async function showFindingDetail(f: AuditFinding, profileById: Map<string, Profi
   const execRows: [string, string][] = task
     ? [
         ["Executado por", responsavel?.full_name ?? "—"],
-        ["Tempo gasto", formatTempoGasto(task)],
+        tempoOuEsforcoRow(task),
         ["Tipo", task.tipo],
         ["Status atual", task.status],
         ["Descrição da tarefa", task.descricao || "—"],
