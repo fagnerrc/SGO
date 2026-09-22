@@ -2595,6 +2595,7 @@ body { background:radial-gradient(circle at 8% 4%,rgba(191,229,209,.44),transpar
 .sidebar-brand h1,.sidebar-brand p { color:#fff }.sidebar-brand p{opacity:.65}
 .sidebar-brand-mark { background:rgba(255,255,255,.16);color:#fff;border:1px solid rgba(255,255,255,.24);box-shadow:none }
 .sidebar-nav,.sidebar-presence { position:relative;z-index:2 }
+.sidebar-nav-shell { position:relative;z-index:2 }
 .sidebar-link { color:rgba(255,255,255,.72);padding:11px 13px;margin-right:0;border-radius:13px }
 .sidebar-link:hover { color:#fff;background:rgba(255,255,255,.1);transform:translateX(3px) }
 .sidebar-link.active { margin-right:-33px;padding-right:38px;color:#176c49;background:#f3f6f7;box-shadow:none;transform:none;border-radius:999px 0 0 999px }
@@ -2921,21 +2922,72 @@ body:has(#timer-dock-mount .timer-dock) .app-shell { padding-bottom:7rem }
   overflow:hidden;
   padding-bottom:12px;
 }
-.sidebar-nav {
+.sidebar-nav-shell {
   flex:1 1 auto;
   min-height:120px;
-  overflow-y:auto;
-  overflow-x:visible;
-  padding-right:3px;
-  scrollbar-width:thin;
-  scrollbar-color:rgba(255,255,255,.28) transparent;
+  margin-right:-17px;
 }
-.sidebar-nav::-webkit-scrollbar { width:4px }
-.sidebar-nav::-webkit-scrollbar-thumb { background:rgba(255,255,255,.28);border-radius:999px }
+.sidebar-nav {
+  width:100%;
+  height:100%;
+  min-height:0;
+  overflow-y:auto;
+  overflow-x:hidden;
+  margin-right:0;
+  padding:0 0 32px;
+  scrollbar-width:none;
+  -ms-overflow-style:none;
+}
+.sidebar-nav::-webkit-scrollbar { display:none;width:0;height:0 }
+.sidebar-nav-shell::after {
+  content:"";
+  position:absolute;
+  right:0;
+  bottom:0;
+  left:0;
+  height:42px;
+  pointer-events:none;
+  background:linear-gradient(180deg,transparent,rgba(25,105,71,.82));
+  opacity:0;
+  transition:opacity .2s ease;
+}
+.sidebar-nav-shell.has-more::after { opacity:.72 }
+.sidebar-scroll-hint {
+  position:absolute;
+  z-index:4;
+  right:10px;
+  bottom:5px;
+  width:27px;
+  height:27px;
+  display:grid;
+  place-items:center;
+  padding:0;
+  border:1px solid rgba(255,255,255,.34);
+  border-radius:50%;
+  color:rgba(255,255,255,.88);
+  background:rgba(18,100,66,.88);
+  box-shadow:0 5px 14px rgba(5,48,30,.13);
+  backdrop-filter:blur(7px);
+  opacity:0;
+  transform:translateY(-2px) scale(.88);
+  pointer-events:none;
+  transition:opacity .2s ease,transform .2s ease,background .2s ease;
+}
+.sidebar-scroll-hint svg { width:15px;height:15px }
+.sidebar-scroll-hint.is-visible {
+  opacity:1;
+  transform:none;
+  pointer-events:auto;
+  animation:sidebarHintFloat 2.2s ease-in-out infinite;
+}
+.sidebar-scroll-hint:hover { background:#155f3f }
+@keyframes sidebarHintFloat { 50%{ transform:translateY(2px) } }
+.sidebar-nav .sidebar-link { min-width:0;margin-right:17px }
+.sidebar-nav .sidebar-link.active { margin-right:0;padding-right:28px }
 .sidebar-presence {
-  flex:0 1 auto;
-  min-height:92px;
-  max-height:min(250px,34vh);
+  flex:0 0 min(280px,35vh);
+  min-height:145px;
+  max-height:min(280px,35vh);
   display:flex;
   flex-direction:column;
   overflow:hidden;
@@ -2954,21 +3006,43 @@ body:has(#timer-dock-mount .timer-dock) .app-shell { padding-bottom:7rem }
 .sidebar-presence-list::-webkit-scrollbar { width:4px }
 .sidebar-presence-list::-webkit-scrollbar-thumb { background:rgba(31,122,82,.32);border-radius:999px }
 .sidebar-presence-alert { flex:0 0 auto }
-@media(max-height:720px){.sidebar-brand{padding-bottom:16px}.sidebar-link{padding-top:8px;padding-bottom:8px}.sidebar-presence{max-height:27vh;margin-top:7px}}
+@media(max-height:720px){.sidebar-brand{padding-bottom:16px}.sidebar-link{padding-top:8px;padding-bottom:8px}.sidebar-presence{flex-basis:30vh;max-height:30vh;margin-top:7px}}
 
-/* The active-link "concave cutout" defined earlier in this file bleeds
-   past the sidebar's own right edge via a negative margin, relying on
-   overflow:visible to render — but .sidebar was later set to
-   overflow:hidden (needed so a long nav list can scroll instead of
-   growing the sidebar past the viewport), which clips that bleed at
-   the sidebar's rounded corner and shows up as a broken/jagged edge.
-   Contained pill instead: same highlight, nothing to clip. */
-.sidebar-link.active {
-  margin-right: 0;
-  padding-right: 13px;
-  border-radius: 999px;
-}
-.sidebar-link.active::before,
-.sidebar-link.active::after {
-  display: none;
+/* Connected active tab: it reaches the page edge while every decorative
+   curve stays inside the nav scroller, so vertical scrolling cannot push
+   the menu sideways or clip its labels. */
+@media (min-width:861px) {
+  .sidebar-nav .sidebar-link.active {
+    isolation:isolate;
+    margin-right:0;
+    padding-right:31px;
+    border-radius:999px 0 0 999px;
+    background:#f7f9f8;
+  }
+  .sidebar-nav .sidebar-link.active::before,
+  .sidebar-nav .sidebar-link.active::after {
+    display:block;
+    content:"";
+    position:absolute;
+    z-index:-1;
+    right:0;
+    width:44px;
+    height:44px;
+    background:transparent;
+    pointer-events:none;
+  }
+  .sidebar-nav .sidebar-link.active::before {
+    top:-44px;
+    border-radius:0 0 36px 0;
+    box-shadow:18px 18px 0 14px #f7f9f8;
+  }
+  .sidebar-nav .sidebar-link.active::after {
+    top:auto;
+    bottom:-44px;
+    left:auto;
+    border-radius:0 36px 0 0;
+    box-shadow:18px -18px 0 14px #f7f9f8;
+    clip-path:none;
+  }
+  .sidebar-nav .sidebar-link.active > * { position:relative;z-index:2 }
 }

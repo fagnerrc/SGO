@@ -201,18 +201,23 @@ export async function renderNav(root: HTMLElement, active: PageKey): Promise<voi
           <p>SGO</p>
         </div>
       </div>
-      <nav class="sidebar-nav">
-        ${links
-          .map(
-            (l) => `
-          <a href="${l.href}" class="sidebar-link${l.key === active ? " active" : ""}">
-            <span class="sidebar-link-icon">${ICONS[l.key]}</span>
-            <span>${l.label}</span>
-            ${l.key === "presence" ? '<span id="presence-nav-badge" class="badge-dot-red" hidden></span>' : ""}
-          </a>`,
-          )
-          .join("")}
-      </nav>
+      <div class="sidebar-nav-shell">
+        <nav class="sidebar-nav">
+          ${links
+            .map(
+              (l) => `
+            <a href="${l.href}" class="sidebar-link${l.key === active ? " active" : ""}">
+              <span class="sidebar-link-icon">${ICONS[l.key]}</span>
+              <span>${l.label}</span>
+              ${l.key === "presence" ? '<span id="presence-nav-badge" class="badge-dot-red" hidden></span>' : ""}
+            </a>`,
+            )
+            .join("")}
+        </nav>
+        <button type="button" class="sidebar-scroll-hint" aria-label="Ver mais opções abaixo" tabindex="-1">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="7 10 12 15 17 10"/></svg>
+        </button>
+      </div>
       <div class="sidebar-presence" id="sidebar-presence" hidden>
         <p class="sidebar-presence-header">EQUIPE ATIVA · <span id="sidebar-presence-count">0</span></p>
         <ul class="sidebar-presence-list" id="sidebar-presence-list"></ul>
@@ -276,6 +281,18 @@ export async function renderNav(root: HTMLElement, active: PageKey): Promise<voi
   });
   backdrop.addEventListener("click", closeSidebar);
   sidebar.querySelectorAll("a.sidebar-link").forEach((a) => a.addEventListener("click", closeSidebar));
+
+  const navScroller = sidebar.querySelector<HTMLElement>(".sidebar-nav")!;
+  const scrollHint = sidebar.querySelector<HTMLButtonElement>(".sidebar-scroll-hint")!;
+  const updateScrollHint = () => {
+    const remaining = navScroller.scrollHeight - navScroller.clientHeight - navScroller.scrollTop;
+    const hasMore = remaining > 8;
+    scrollHint.classList.toggle("is-visible", hasMore);
+    navScroller.parentElement?.classList.toggle("has-more", hasMore);
+  };
+  navScroller.addEventListener("scroll", updateScrollHint, { passive: true });
+  scrollHint.addEventListener("click", () => navScroller.scrollBy({ top: Math.max(120, navScroller.clientHeight * 0.55), behavior: "smooth" }));
+  requestAnimationFrame(updateScrollHint);
 
   root.querySelector("#nav-logout-btn")!.addEventListener("click", async () => {
     await logout();
@@ -471,6 +488,7 @@ function renderPresenceWidget(root: HTMLElement, profiles: TeamPresenceRow[]): v
 
   navBadge.hidden = inactive2h.length === 0;
   if (inactive2h.length > 0) navBadge.textContent = String(inactive2h.length);
+  requestAnimationFrame(() => root.querySelector<HTMLElement>(".sidebar-nav")?.dispatchEvent(new Event("scroll")));
 }
 
 function updateBadge(root: HTMLElement, notifications: AppNotification[]): void {
