@@ -1,3 +1,4 @@
+import { FunctionsHttpError } from "@supabase/supabase-js";
 import { resetBrandingCache } from "./branding";
 import { clearCachedTeamPresence } from "./presence";
 import { clearCachedProfile } from "./profiles";
@@ -32,6 +33,19 @@ export async function login(email: string, pin: string): Promise<Session | Login
   });
 
   if (error) {
+    // pin-login answers a wrong PIN / locked account with HTTP 401, which
+    // functions.invoke surfaces as an error (not data) — read the body so
+    // those show their real message instead of "Não foi possível conectar".
+    if (error instanceof FunctionsHttpError) {
+      try {
+        const body = await error.context.json();
+        if (body?.errorCode) {
+          return { errorCode: body.errorCode, lockedUntil: body.lockedUntil };
+        }
+      } catch {
+        // fall through to the generic error
+      }
+    }
     return { errorCode: "SERVER_ERROR" };
   }
   if (!data.success) {
