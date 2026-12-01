@@ -3,7 +3,9 @@
 // goes through a SECURITY DEFINER RPC. File parsing lives in
 // bankParsers.ts (pure, no I/O).
 
+import { matchTitles, type MatchBankLine, type MatchTitle } from "./bankMatching";
 import type { ParsedStatement } from "./bankParsers";
+import type { ParsedErpReport } from "./erpParsers";
 import { getClient, throwSupabaseError } from "./supabase";
 
 export interface FinEntity {
@@ -22,6 +24,7 @@ export interface BankAccount {
   agency: string;
   account_number: string;
   import_format: "ITAU_XLSX" | "OFX";
+  erp_name: string | null;
   base_balance: number | null;
   base_date: string | null;
   active: boolean;
@@ -36,6 +39,7 @@ export interface BankAccountOverview {
   account_number: string;
   import_format: "ITAU_XLSX" | "OFX";
   active: boolean;
+  erp_name: string | null;
   opening_balance: number | null;
   closing_balance: number | null;
   credits: number;
@@ -47,6 +51,8 @@ export interface BankAccountOverview {
   transfer_count: number;
   ignored_count: number;
   reconciled_count: number;
+  title_count: number;
+  title_pending_count: number;
   last_import_at: string | null;
   last_posted_on: string | null;
 }
@@ -127,6 +133,8 @@ export async function getAccountsOverview(month: Date): Promise<BankAccountOverv
     transfer_count: Number(row.transfer_count),
     ignored_count: Number(row.ignored_count),
     reconciled_count: Number(row.reconciled_count),
+    title_count: Number(row.title_count),
+    title_pending_count: Number(row.title_pending_count),
   }));
 }
 
@@ -248,3 +256,178 @@ export const lockBankModule = () => callAction<void>("lock_bank_module", {});
 
 export const setBankModulePassword = (current: string, next: string) =>
   callAction<void>("set_bank_module_password", { p_current: current, p_new: next });
+
+// ------------------------------------------- ERP titles & matching (0050)
+
+export interface ErpTitleRow {
+  id: string;
+  account_id: string | null;
+  kind: "PAGO" | "RECEBIDO";
+  tipo: string;
+  numero: string;
+  seq: string;
+  party: string;
+  paid_on: string;
+  description: string;
+  paid_amount: number;
+  document: string;
+  erp_account: string;
+  payment_method: string;
+  bank_transaction_id: string | null;
+  status: "PENDENTE" | "CONCILIADO" | "IGNORADO";
+  note: string;
+}
+
+export interface ErpImportResult {
+  id: string;
+  entity_code: string;
+  kind: "PAGO" | "RECEBIDO";
+  total_titles: number;
+  inserted_titles: number;
+  duplicate_titles: number;
+  total_amount: number;
+  unmapped_accounts: string[];
+}
+
+const TITLE_COLUMNS = "id, account_id, kind, tipo, numero, seq, party, paid_on, description, paid_amount, document, erp_account, payment_method, bank_transaction_id, status, note";
+
+// PostgREST caps a response at 1000 rows — a month of every account
+// together goes past that, so the automatic pass reads in pages.
+async function fetchAllPages<T>(build: (from: number, to: number) => PromiseLike<{ data: unknown; error: { message: string } | null }>): Promise<T[]> {
+  const pageSize = 1000;
+  const rows: T[] = [];
+  for (let from = 0; ; from += pageSize) {
+    const { data, error } = await build(from, from + pageSize - 1);
+    if (error) throwSupabaseError(error);
+    const page = (data ?? []) as T[];
+    rows.push(...page);
+    if (page.length < pageSize) return rows;
+  }
+}
+
+export async function listAccountTitles(accountId: string, month: Date): Promise<ErpTitleRow[]> {
+  const rows = await fetchAllPages<ErpTitleRow>((from, to) =>
+    getClient()
+      .from("erp_titles")
+      .select(TITLE_COLUMNS)
+      .eq("account_id", accountId)
+      .gte("paid_on", monthStart(month))
+      .lt("paid_on", nextMonthStart(month))
+      .order("paid_on")
+      .order("id")
+      .range(from, to),
+  );
+  return rows.map((t) => ({ ...t, paid_amount: Number(t.paid_amount) }));
+}
+
+// Titles already tied to these bank lines (whatever their month).
+export async function listTitlesForTransactions(transactionIds: string[]): Promise<ErpTitleRow[]> {
+  if (transactionIds.length === 0) return [];
+  const rows: ErpTitleRow[] = [];
+  for (let i = 0; i < transactionIds.length; i += 200) {
+    const { data, error } = await getClient().from("erp_titles").select(TITLE_COLUMNS).in("bank_transaction_id", transactionIds.slice(i, i + 200));
+    if (error) throwSupabaseError(error);
+    rows.push(...(data as ErpTitleRow[]));
+  }
+  return rows.map((t) => ({ ...t, paid_amount: Number(t.paid_amount) }));
+}
+
+// Open titles of one account near a date — the manual matching picker.
+export async function listOpenTitlesNear(accountId: string, date: string, days: number): Promise<ErpTitleRow[]> {
+  const shift = (d: number) => {
+    const x = new Date(`${date}T00:00:00Z`);
+    x.setUTCDate(x.getUTCDate() + d);
+    return x.toISOString().slice(0, 10);
+  };
+  const { data, error } = await getClient()
+    .from("erp_titles")
+    .select(TITLE_COLUMNS)
+    .eq("account_id", accountId)
+    .eq("status", "PENDENTE")
+    .gte("paid_on", shift(-days))
+    .lte("paid_on", shift(days))
+    .order("paid_on")
+    .limit(500);
+  if (error) throwSupabaseError(error);
+  return (data as ErpTitleRow[]).map((t) => ({ ...t, paid_amount: Number(t.paid_amount) }));
+}
+
+export const importErpTitles = (report: ParsedErpReport, fileName: string) =>
+  callAction<ErpImportResult>("import_erp_titles", {
+    p_cnpj: report.cnpj,
+    p_kind: report.kind,
+    p_file_name: fileName,
+    p_period_start: report.periodStart,
+    p_period_end: report.periodEnd,
+    p_titles: report.titles,
+  });
+
+export const reconcileTransaction = (transactionId: string, titleIds: string[]) =>
+  callAction<boolean>("reconcile_bank_transaction", { p_transaction_id: transactionId, p_title_ids: titleIds });
+
+export const unreconcileTransaction = (transactionId: string) => callAction<void>("unreconcile_bank_transaction", { p_transaction_id: transactionId });
+
+export const setTitleStatus = (titleId: string, status: "PENDENTE" | "IGNORADO", note = "") =>
+  callAction<void>("set_erp_title_status", { p_title_id: titleId, p_status: status, p_note: note });
+
+export const setAccountErpName = (accountId: string, erpName: string) =>
+  callAction<BankAccount>("set_bank_account_erp_name", { p_account_id: accountId, p_erp_name: erpName });
+
+// The automatic pass over a date range: every still-open title against
+// every bank line that has no titles yet (pending, or a transfer — the
+// ERP books those too), then the proposals go to the database in one
+// batch, which re-checks each before writing.
+export async function runAutoMatch(start: string, end: string): Promise<{ reconciled: number; skipped: number }> {
+  const widen = (date: string, days: number) => {
+    const x = new Date(`${date}T00:00:00Z`);
+    x.setUTCDate(x.getUTCDate() + days);
+    return x.toISOString().slice(0, 10);
+  };
+  const [titles, lines, linked] = await Promise.all([
+    fetchAllPages<MatchTitle>((from, to) =>
+      getClient()
+        .from("erp_titles")
+        .select("id, account_id, kind, paid_on, paid_amount, document, description")
+        .eq("status", "PENDENTE")
+        .not("account_id", "is", null)
+        .gte("paid_on", start)
+        .lte("paid_on", end)
+        .order("id")
+        .range(from, to),
+    ),
+    fetchAllPages<MatchBankLine & { status: string }>((from, to) =>
+      getClient()
+        .from("bank_transactions")
+        .select("id, account_id, posted_on, amount, description, counterparty_name, status")
+        .in("status", ["PENDENTE", "TRANSFERENCIA"])
+        .gte("posted_on", widen(start, -5))
+        .lte("posted_on", widen(end, 5))
+        .order("id")
+        .range(from, to),
+    ),
+    fetchAllPages<{ bank_transaction_id: string }>((from, to) =>
+      getClient()
+        .from("erp_titles")
+        .select("bank_transaction_id")
+        .not("bank_transaction_id", "is", null)
+        .gte("paid_on", widen(start, -10))
+        .lte("paid_on", widen(end, 10))
+        .order("id")
+        .range(from, to),
+    ),
+  ]);
+  const taken = new Set(linked.map((r) => r.bank_transaction_id));
+  const links = matchTitles(
+    lines.filter((l) => !taken.has(l.id)).map((l) => ({ ...l, amount: Number(l.amount) })),
+    titles.map((t) => ({ ...t, paid_amount: Number(t.paid_amount) })),
+  );
+  if (links.length === 0) return { reconciled: 0, skipped: 0 };
+  let reconciled = 0;
+  let skipped = 0;
+  for (let i = 0; i < links.length; i += 200) {
+    const result = await callAction<{ reconciled: number; skipped: number }>("reconcile_bank_transactions_batch", { p_links: links.slice(i, i + 200) });
+    reconciled += result.reconciled;
+    skipped += result.skipped;
+  }
+  return { reconciled, skipped };
+}

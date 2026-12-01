@@ -15,8 +15,17 @@ import {
   listAccountImports,
   listAccountTransactions,
   listBankAccounts,
+  listAccountTitles,
   listEntities,
+  listOpenTitlesNear,
+  listTitlesForTransactions,
   lockBankModule,
+  reconcileTransaction,
+  runAutoMatch,
+  setAccountErpName,
+  setTitleStatus,
+  unreconcileTransaction,
+  importErpTitles,
   setBankModulePassword,
   setTransactionStatus,
   unlockBankModule,
@@ -25,9 +34,12 @@ import {
   type BankModuleStatus,
   type BankStatementImport,
   type BankTransaction,
+  type ErpImportResult,
+  type ErpTitleRow,
   type FinEntity,
 } from "../lib/bank";
 import { accountMatches, parseStatementFile, type ParsedStatement } from "../lib/bankParsers";
+import type { ParsedErpReport } from "../lib/erpParsers";
 import { openFormModal } from "./modal";
 import { renderNav } from "./nav";
 import { toastError, toastSuccess } from "./toast";
@@ -231,6 +243,8 @@ export async function renderBankOverview(root: HTMLElement, onOpenAccount: (acco
     const lines = sum((r) => r.line_count);
     const pending = sum((r) => r.pending_count);
     const transfers = sum((r) => r.transfer_count);
+    const titleCount = sum((r) => r.title_count);
+    const titlePending = sum((r) => r.title_pending_count);
     const treated = lines === 0 ? 0 : Math.round(((lines - pending) / lines) * 100);
     const missing = visible.filter((r) => r.line_count === 0);
 
@@ -250,6 +264,8 @@ export async function renderBankOverview(root: HTMLElement, onOpenAccount: (acco
           <button type="button" id="lock-btn" class="btn-outline" title="Fechar o módulo neste computador">${ICON_LOCK} Bloquear</button>
           ${moduleStatus?.can_configure ? `<button type="button" id="password-btn" class="btn-outline">Alterar senha</button>` : ""}
           <button type="button" id="new-account-btn" class="btn-outline">+ Conta</button>
+          <button type="button" id="automatch-btn" class="btn-outline">Conciliar automaticamente</button>
+          <button type="button" id="import-erp-btn" class="btn-primary">${ICON_UPLOAD} Importar contas pagas</button>
           <button type="button" id="import-btn" class="btn-primary">${ICON_UPLOAD} Importar extratos</button>
         </div>
       </section>
@@ -288,9 +304,15 @@ export async function renderBankOverview(root: HTMLElement, onOpenAccount: (acco
         </article>
         <article class="kpi-tile tile-lavender">
           <span class="kpi-tile-icon">${ICON_CHECK}</span>
-          <span class="kpi-label">Lançamentos tratados</span>
+          <span class="kpi-label">Banco conciliado</span>
           <div class="kpi-value">${lines ? `${treated}%` : "—"}</div>
-          <div class="kpi-sub">${pending} pendentes · ${transfers} transferências</div>
+          <div class="kpi-sub">${pending} lançamentos pendentes · ${transfers} transferências</div>
+        </article>
+        <article class="kpi-tile tile-blue">
+          <span class="kpi-tile-icon">${ICON_CHECK}</span>
+          <span class="kpi-label">Títulos do sistema</span>
+          <div class="kpi-value">${titleCount ? `${Math.round(((titleCount - titlePending) / titleCount) * 100)}%` : "—"}</div>
+          <div class="kpi-sub">${titleCount ? `${titlePending} de ${titleCount} sem lançamento no banco` : "importe as contas pagas"}</div>
         </article>
       </div>
 
@@ -344,6 +366,23 @@ export async function renderBankOverview(root: HTMLElement, onOpenAccount: (acco
     shell.querySelector("#import-btn")!.addEventListener("click", () => void openImportModal(() => void renderPage()));
     shell.querySelector("#new-account-btn")!.addEventListener("click", () => void openNewAccountModal(entities, () => void renderPage()));
     shell.querySelector("#lock-btn")!.addEventListener("click", () => void lockAndLeave());
+    shell.querySelector("#import-erp-btn")!.addEventListener("click", () => void openErpImportModal(() => void renderPage()));
+    shell.querySelector("#automatch-btn")!.addEventListener("click", async (event) => {
+      const btn = event.currentTarget as HTMLButtonElement;
+      btn.disabled = true;
+      btn.textContent = "Conciliando...";
+      try {
+        const end = new Date(selectedMonth.getFullYear(), selectedMonth.getMonth() + 1, 0);
+        const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+        const result = await runAutoMatch(iso(selectedMonth), iso(end));
+        toastSuccess(result.reconciled ? `${result.reconciled} lançamentos conciliados.` : "Nada novo para conciliar automaticamente.");
+        await renderPage();
+      } catch (err) {
+        toastError(friendlyError(err));
+        btn.disabled = false;
+        btn.textContent = "Conciliar automaticamente";
+      }
+    });
     shell.querySelector("#password-btn")?.addEventListener("click", () => void openChangePasswordModal());
   }
 
@@ -368,6 +407,7 @@ function accountCard(r: BankAccountOverview): string {
       </div>
       <div class="bank-progress" title="${percent}% dos lançamentos tratados"><i style="width:${percent}%"></i></div>
       <p class="bank-card-foot">${empty ? "Nenhum lançamento no mês" : `${r.line_count} lançamentos · ${percent}% tratados`}</p>
+      ${r.title_count ? `<p class="bank-card-foot ${r.title_pending_count ? "bank-card-warn" : ""}">${r.title_pending_count ? `${r.title_pending_count} títulos do sistema sem banco` : `${r.title_count} títulos do sistema · todos encontrados ✓`}</p>` : ""}
     </button>`;
 }
 
@@ -403,16 +443,30 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
     let transactions: BankTransaction[];
     let overview: BankAccountOverview | undefined;
     let imports: BankStatementImport[];
+    let monthTitles: ErpTitleRow[];
     try {
-      const [tx, ov, im] = await Promise.all([listAccountTransactions(accountId, selectedMonth), getAccountsOverview(selectedMonth), listAccountImports(accountId)]);
+      const [tx, ov, im, mt] = await Promise.all([
+        listAccountTransactions(accountId, selectedMonth),
+        getAccountsOverview(selectedMonth),
+        listAccountImports(accountId),
+        listAccountTitles(accountId, selectedMonth),
+      ]);
       transactions = tx;
       overview = ov.find((r) => r.account_id === accountId);
       imports = im;
+      monthTitles = mt;
     } catch (err) {
       shell.innerHTML = `<p class="error">Não foi possível carregar os lançamentos: ${escapeHtml((err as Error).message)}</p>`;
       return;
     }
-    const pairs = await getTransferCounterparts(transactions.filter((t) => t.transfer_pair_id).map((t) => t.transfer_pair_id!)).catch(() => new Map());
+    const [pairs, linkedTitles] = await Promise.all([
+      getTransferCounterparts(transactions.filter((t) => t.transfer_pair_id).map((t) => t.transfer_pair_id!)).catch(() => new Map()),
+      listTitlesForTransactions(transactions.map((t) => t.id)).catch(() => [] as ErpTitleRow[]),
+    ]);
+    const titlesByTx = new Map<string, ErpTitleRow[]>();
+    for (const t of linkedTitles) titlesByTx.set(t.bank_transaction_id!, [...(titlesByTx.get(t.bank_transaction_id!) ?? []), t]);
+    const openTitles = monthTitles.filter((t) => t.status === "PENDENTE");
+    const ignoredTitles = monthTitles.filter((t) => t.status === "IGNORADO");
 
     // Running balance follows the bank's own order, before any filtering.
     let running = overview?.opening_balance ?? null;
@@ -425,16 +479,24 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
     const counts = {
       TODOS: transactions.length,
       PENDENTE: transactions.filter((t) => t.status === "PENDENTE").length,
+      CONCILIADO: transactions.filter((t) => t.status === "CONCILIADO").length,
       TRANSFERENCIA: transactions.filter((t) => t.status === "TRANSFERENCIA").length,
       IGNORADO: transactions.filter((t) => t.status === "IGNORADO").length,
-      CONCILIADO: transactions.filter((t) => t.status === "CONCILIADO").length,
     };
     const term = search.trim().toLowerCase();
     const visible = transactions.filter(
       (t) =>
         (filter === "TODOS" || t.status === filter) &&
-        (!term || `${t.description} ${t.counterparty_name} ${t.counterparty_doc} ${t.amount.toFixed(2).replace(".", ",")}`.toLowerCase().includes(term)),
+        (!term ||
+          `${t.description} ${t.counterparty_name} ${t.counterparty_doc} ${t.amount.toFixed(2).replace(".", ",")} ${(titlesByTx.get(t.id) ?? []).map((x) => x.description).join(" ")}`
+            .toLowerCase()
+            .includes(term)),
     );
+
+    const titlesSummary = (titles: ErpTitleRow[]) => {
+      const names = titles.slice(0, 2).map((x) => escapeHtml(x.description || x.party)).join(" · ");
+      return `<span class="bank-linked">✓ ${titles.length === 1 ? "1 título" : `${titles.length} títulos`} do sistema</span> ${names}${titles.length > 2 ? ` · +${titles.length - 2}` : ""}`;
+    };
 
     shell.innerHTML = `
       <button id="back-btn" class="link-button" style="margin-bottom:0.6rem">&larr; Todas as contas</button>
@@ -442,7 +504,8 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
         <div>
           <span class="eyebrow">${escapeHtml(entity?.code ?? "")} · ${escapeHtml(entity?.legal_name ?? "")}</span>
           <h1>${escapeHtml(account.nickname)} <span class="bank-chip">${escapeHtml(shortBank(account.bank_name, account.bank_code))}</span></h1>
-          <p class="dashboard-subtitle">Agência ${escapeHtml(account.agency)} · Conta ${escapeHtml(account.account_number)} · importação por ${account.import_format === "ITAU_XLSX" ? "Excel do Itaú" : "OFX"}</p>
+          <p class="dashboard-subtitle">Agência ${escapeHtml(account.agency)} · Conta ${escapeHtml(account.account_number)} · extrato por ${account.import_format === "ITAU_XLSX" ? "Excel do Itaú" : "OFX"} ·
+            no sistema: <strong>${escapeHtml(account.erp_name ?? "não definido")}</strong> <button type="button" id="erp-name-btn" class="link-button">alterar</button></p>
         </div>
         <div class="app-header-actions">
           <button type="button" id="import-btn" class="btn-primary">${ICON_UPLOAD} Importar extrato</button>
@@ -459,14 +522,14 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
         <article class="kpi-tile tile-lavender"><span class="kpi-label">Saldo inicial</span><div class="kpi-value bank-kpi-money">${formatBRL(overview?.opening_balance ?? null)}</div><div class="kpi-sub">fim do mês anterior</div></article>
         <article class="kpi-tile tile-mint"><span class="kpi-label">Entradas</span><div class="kpi-value bank-kpi-money">${formatBRL((overview?.credits ?? 0) + (overview?.transfers_in ?? 0))}</div><div class="kpi-sub">${formatBRL(overview?.transfers_in ?? 0)} de transferências</div></article>
         <article class="kpi-tile tile-pink"><span class="kpi-label">Saídas</span><div class="kpi-value bank-kpi-money">${formatBRL(Math.abs((overview?.debits ?? 0) + (overview?.transfers_out ?? 0)))}</div><div class="kpi-sub">${formatBRL(Math.abs(overview?.transfers_out ?? 0))} de transferências</div></article>
-        <article class="kpi-tile tile-blue"><span class="kpi-label">Saldo final</span><div class="kpi-value bank-kpi-money">${formatBRL(overview?.closing_balance ?? null)}</div><div class="kpi-sub">${counts.PENDENTE} pendentes de ${counts.TODOS}</div></article>
+        <article class="kpi-tile tile-blue"><span class="kpi-label">Saldo final</span><div class="kpi-value bank-kpi-money">${formatBRL(overview?.closing_balance ?? null)}</div><div class="kpi-sub">${counts.PENDENTE} pendentes no banco · ${openTitles.length} no sistema</div></article>
       </div>
 
       <div class="toolbar">
-        <input id="tx-search" class="control grow" type="search" placeholder="Buscar descrição, nome, CNPJ ou valor..." value="${escapeHtml(search)}" />
+        <input id="tx-search" class="control grow" type="search" placeholder="Buscar descrição, nome, CNPJ, valor ou título..." value="${escapeHtml(search)}" />
       </div>
       <div class="tabs">
-        ${(["TODOS", "PENDENTE", "TRANSFERENCIA", "IGNORADO"] as const)
+        ${(["TODOS", "PENDENTE", "CONCILIADO", "TRANSFERENCIA", "IGNORADO"] as const)
           .map(
             (key) =>
               `<button type="button" class="tab${filter === key ? " active" : ""}" data-filter="${key}">${key === "TODOS" ? "Todos" : STATUS_LABEL[key]} <span class="tab-count">${counts[key]}</span></button>`,
@@ -474,37 +537,43 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
           .join("")}
       </div>
 
+      <h2 class="bank-section-title">No banco <span>${transactions.length} lançamentos</span></h2>
       <div class="card table-card bank-table-card">
         ${
           visible.length === 0
             ? `<p class="bank-empty">${transactions.length === 0 ? "Nenhum lançamento neste mês — importe o extrato." : "Nenhum lançamento com esse filtro."}</p>`
             : `<table class="data-table bank-table">
-          <colgroup><col style="width:92px" /><col /><col style="width:140px" /><col style="width:140px" /><col style="width:150px" /><col style="width:104px" /></colgroup>
+          <colgroup><col style="width:92px" /><col /><col style="width:140px" /><col style="width:140px" /><col style="width:130px" /><col style="width:150px" /></colgroup>
           <thead><tr><th>Data</th><th>Lançamento</th><th class="num">Valor</th><th class="num">Saldo</th><th>Situação</th><th></th></tr></thead>
           <tbody>
             ${visible
               .map((t) => {
                 const pair = t.transfer_pair_id ? pairs.get(t.transfer_pair_id) : undefined;
-                const detail =
-                  t.status === "TRANSFERENCIA" && pair
-                    ? `${t.amount < 0 ? "→ para" : "← de"} ${escapeHtml(accountName(pair.account_id))}`
-                    : t.status === "IGNORADO" && t.note
-                      ? `Motivo: ${escapeHtml(t.note)}`
-                      : [t.counterparty_name, t.counterparty_doc].filter(Boolean).map(escapeHtml).join(" · ");
+                const linked = titlesByTx.get(t.id) ?? [];
+                const details: string[] = [];
+                if (t.status === "TRANSFERENCIA" && pair) details.push(`${t.amount < 0 ? "→ para" : "← de"} ${escapeHtml(accountName(pair.account_id))}`);
+                if (linked.length) details.push(titlesSummary(linked));
+                if (t.status === "IGNORADO" && t.note) details.push(`Motivo: ${escapeHtml(t.note)}`);
+                if (!details.length) {
+                  const who = [t.counterparty_name, t.counterparty_doc].filter(Boolean).map(escapeHtml).join(" · ");
+                  if (who) details.push(who);
+                }
+                const actions =
+                  t.status === "PENDENTE"
+                    ? `<button type="button" class="link-button" data-match="${t.id}">Conciliar</button> <button type="button" class="link-button bank-muted-link" data-ignore="${t.id}">Ignorar</button>`
+                    : linked.length
+                      ? `<button type="button" class="link-button" data-unmatch="${t.id}">Desfazer</button>`
+                      : t.status === "IGNORADO" || t.status === "TRANSFERENCIA"
+                        ? `${t.status === "TRANSFERENCIA" ? `<button type="button" class="link-button" data-match="${t.id}">Títulos</button> ` : ""}<button type="button" class="link-button bank-muted-link" data-undo="${t.id}">Desfazer</button>`
+                        : "";
                 return `
               <tr>
                 <td>${brDate(t.posted_on)}</td>
-                <td class="wrap-cell"><div class="bank-desc">${escapeHtml(t.description)}</div>${detail ? `<div class="bank-desc-sub">${detail}</div>` : ""}</td>
+                <td class="wrap-cell"><div class="bank-desc">${escapeHtml(t.description)}</div>${details.map((d) => `<div class="bank-desc-sub">${d}</div>`).join("")}</td>
                 <td class="num ${amountClass(t.amount)}">${formatBRL(t.amount)}</td>
                 <td class="num bank-running">${formatBRL(balances.get(t.id) ?? null)}</td>
                 <td><span class="badge ${STATUS_BADGE[t.status]}">${STATUS_LABEL[t.status]}</span></td>
-                <td>${
-                  t.status === "PENDENTE"
-                    ? `<button type="button" class="link-button" data-ignore="${t.id}">Ignorar</button>`
-                    : t.status === "IGNORADO" || t.status === "TRANSFERENCIA"
-                      ? `<button type="button" class="link-button" data-undo="${t.id}">Desfazer</button>`
-                      : ""
-                }</td>
+                <td>${actions}</td>
               </tr>`;
               })
               .join("")}
@@ -513,8 +582,44 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
         }
       </div>
 
+      <h2 class="bank-section-title">No sistema, sem lançamento no banco <span>${openTitles.length} ${openTitles.length === 1 ? "título" : "títulos"} · ${formatBRL(openTitles.reduce((s, t) => s + t.paid_amount, 0))}</span></h2>
+      <div class="card table-card bank-table-card">
+        ${
+          !account.erp_name
+            ? `<p class="bank-empty">Defina o nome desta conta no sistema (link "alterar" acima) para os títulos importados caírem aqui.</p>`
+            : openTitles.length === 0
+              ? `<p class="bank-empty">${monthTitles.length ? "Todos os títulos do mês foram encontrados no banco. ✓" : "Nenhum título do sistema neste mês — importe o relatório de contas pagas."}</p>`
+              : `<table class="data-table bank-table">
+          <colgroup><col style="width:92px" /><col /><col style="width:140px" /><col style="width:130px" /><col style="width:110px" /></colgroup>
+          <thead><tr><th>Pago em</th><th>Título</th><th class="num">Valor</th><th>Documento</th><th></th></tr></thead>
+          <tbody>${openTitles
+            .map(
+              (t) => `<tr>
+              <td>${brDate(t.paid_on)}</td>
+              <td class="wrap-cell"><div class="bank-desc">${escapeHtml(t.description || t.party)}</div><div class="bank-desc-sub">${escapeHtml(t.party)} · ${escapeHtml(t.payment_method)} · título ${escapeHtml(t.numero)}/${escapeHtml(t.seq)}</div></td>
+              <td class="num ${t.kind === "PAGO" ? "bank-amount-neg" : "bank-amount-pos"}">${formatBRL(t.kind === "PAGO" ? -t.paid_amount : t.paid_amount)}</td>
+              <td>${escapeHtml(t.document)}</td>
+              <td><button type="button" class="link-button bank-muted-link" data-ignore-title="${t.id}">Ignorar</button></td>
+            </tr>`,
+            )
+            .join("")}</tbody>
+        </table>`
+        }
+        ${
+          ignoredTitles.length
+            ? `<details class="bank-ignored-titles"><summary>${ignoredTitles.length} ${ignoredTitles.length === 1 ? "título ignorado" : "títulos ignorados"}</summary>
+            ${ignoredTitles
+              .map(
+                (t) =>
+                  `<div class="bank-ignored-row"><span>${brDate(t.paid_on)} · ${escapeHtml(t.description || t.party)} · ${formatBRL(t.paid_amount)} — ${escapeHtml(t.note)}</span><button type="button" class="link-button" data-unignore-title="${t.id}">Desfazer</button></div>`,
+              )
+              .join("")}</details>`
+            : ""
+        }
+      </div>
+
       <details class="card bank-imports">
-        <summary>Histórico de importações (${imports.length})</summary>
+        <summary>Histórico de importações do extrato (${imports.length})</summary>
         ${
           imports.length === 0
             ? `<p class="bank-empty">Nenhum extrato importado ainda.</p>`
@@ -564,38 +669,163 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
         again?.setSelectionRange(again.value.length, again.value.length);
       }, 250);
     });
-    shell.querySelectorAll<HTMLButtonElement>("[data-ignore]").forEach((btn) =>
-      btn.addEventListener("click", async () => {
-        const values = await openFormModal({
-          title: "Ignorar lançamento",
-          description: "Ele deixa de contar como pendente. Use para o que não precisa ser conciliado (ex.: aplicação automática, estorno que se anulou).",
-          fields: [{ name: "note", label: "Motivo", type: "text", required: true }],
-          confirmLabel: "Ignorar",
-        });
-        if (!values) return;
-        try {
-          await setTransactionStatus(btn.dataset.ignore!, "IGNORADO", values.note);
-          await renderPage();
-        } catch (err) {
-          toastError((err as Error).message);
-        }
+
+    const act = (selector: string, run: (id: string) => Promise<unknown>) =>
+      shell.querySelectorAll<HTMLButtonElement>(selector).forEach((btn) =>
+        btn.addEventListener("click", async () => {
+          const id = Object.values(btn.dataset)[0]!;
+          try {
+            await run(id);
+            await renderPage();
+          } catch (err) {
+            toastError(friendlyError(err));
+          }
+        }),
+      );
+    act("[data-ignore]", async (id) => {
+      const values = await openFormModal({
+        title: "Ignorar lançamento do banco",
+        description: "Ele deixa de contar como pendente. Use para o que não precisa de título no sistema (ex.: aplicação automática, estorno que se anulou).",
+        fields: [{ name: "note", label: "Motivo", required: true }],
+        confirmLabel: "Ignorar",
+      });
+      if (values) await setTransactionStatus(id, "IGNORADO", values.note);
+    });
+    act("[data-undo]", (id) => setTransactionStatus(id, "PENDENTE"));
+    act("[data-unmatch]", (id) => unreconcileTransaction(id));
+    act("[data-ignore-title]", async (id) => {
+      const values = await openFormModal({
+        title: "Ignorar título do sistema",
+        description: "Use para título que não vai aparecer neste banco (ex.: baixado em outra conta, lançamento só contábil).",
+        fields: [{ name: "note", label: "Motivo", required: true }],
+        confirmLabel: "Ignorar",
+      });
+      if (values) await setTitleStatus(id, "IGNORADO", values.note);
+    });
+    act("[data-unignore-title]", (id) => setTitleStatus(id, "PENDENTE"));
+    shell.querySelectorAll<HTMLButtonElement>("[data-match]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const tx = transactions.find((t) => t.id === btn.dataset.match)!;
+        void openManualMatchModal(tx, () => void renderPage());
       }),
     );
-    shell.querySelectorAll<HTMLButtonElement>("[data-undo]").forEach((btn) =>
-      btn.addEventListener("click", async () => {
-        try {
-          await setTransactionStatus(btn.dataset.undo!, "PENDENTE");
-          toastSuccess("Lançamento voltou para pendente.");
-          await renderPage();
-        } catch (err) {
-          toastError((err as Error).message);
-        }
-      }),
-    );
+    shell.querySelector("#erp-name-btn")!.addEventListener("click", async () => {
+      const values = await openFormModal({
+        title: "Nome da conta no sistema",
+        description: 'Como esta conta aparece na coluna "Conta" do relatório do sistema (Átrio), antes da barra. Ex.: ITAU TB.',
+        fields: [{ name: "erp", label: "Nome no sistema", defaultValue: account.erp_name ?? "" }],
+        confirmLabel: "Salvar",
+      });
+      if (!values) return;
+      try {
+        account = await setAccountErpName(account.id, values.erp);
+        toastSuccess("Nome no sistema atualizado.");
+        await renderPage();
+      } catch (err) {
+        toastError(friendlyError(err));
+      }
+    });
     shell.querySelector("#import-btn")!.addEventListener("click", () => void openImportModal(() => void renderPage()));
   }
 
   await renderPage();
+}
+
+// ======================================================= manual matching
+
+async function openManualMatchModal(tx: BankTransaction, onDone: () => void): Promise<void> {
+  let titles: ErpTitleRow[];
+  try {
+    titles = await listOpenTitlesNear(tx.account_id, tx.posted_on, 10);
+  } catch (err) {
+    toastError(friendlyError(err));
+    return;
+  }
+  const wantKind = tx.amount < 0 ? "PAGO" : "RECEBIDO";
+  titles = titles.filter((t) => t.kind === wantKind);
+  const target = Math.round(Math.abs(tx.amount) * 100);
+  const selected = new Set<string>();
+  let term = "";
+
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay open";
+  overlay.innerHTML = `
+    <div class="modal bank-import-modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <div>
+          <h3>Conciliar lançamento</h3>
+          <p>${brDate(tx.posted_on)} · ${escapeHtml(tx.description)} ${tx.counterparty_name ? `· ${escapeHtml(tx.counterparty_name)}` : ""} · <strong>${formatBRL(tx.amount)}</strong></p>
+        </div>
+        <button type="button" class="modal-close" aria-label="Fechar">&times;</button>
+      </div>
+      <div class="modal-body">
+        <input id="match-search" class="bank-match-search" type="search" placeholder="Filtrar títulos (nome, valor, documento)..." />
+        <p class="bank-match-hint">Títulos em aberto desta conta, de 10 dias antes a 10 dias depois. Marque os que formam este lançamento — a soma precisa bater exatamente.</p>
+        <div id="match-list" class="bank-match-list"></div>
+        <div class="bank-match-total" id="match-total"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn-outline" id="match-cancel">Cancelar</button>
+          <button type="button" class="btn-primary" id="match-confirm" disabled>Conciliar</button>
+        </div>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const listEl = overlay.querySelector<HTMLDivElement>("#match-list")!;
+  const totalEl = overlay.querySelector<HTMLDivElement>("#match-total")!;
+  const confirmBtn = overlay.querySelector<HTMLButtonElement>("#match-confirm")!;
+  const close = () => overlay.remove();
+  overlay.querySelector(".modal-close")!.addEventListener("click", close);
+  overlay.querySelector("#match-cancel")!.addEventListener("click", close);
+
+  function render(): void {
+    const visible = titles.filter(
+      (t) => selected.has(t.id) || !term || `${t.description} ${t.party} ${t.document} ${t.paid_amount.toFixed(2).replace(".", ",")}`.toLowerCase().includes(term),
+    );
+    listEl.innerHTML = visible.length
+      ? visible
+          .map(
+            (t) => `
+        <label class="bank-match-row${selected.has(t.id) ? " is-selected" : ""}">
+          <input type="checkbox" data-id="${t.id}" ${selected.has(t.id) ? "checked" : ""} />
+          <span class="bank-match-date">${brDate(t.paid_on)}</span>
+          <span class="bank-match-desc"><strong>${escapeHtml(t.description || t.party)}</strong><small>${escapeHtml(t.party)} · doc ${escapeHtml(t.document)} · ${escapeHtml(t.payment_method)}</small></span>
+          <span class="bank-match-value">${formatBRL(t.paid_amount)}</span>
+        </label>`,
+          )
+          .join("")
+      : `<p class="bank-empty">Nenhum título em aberto nesse período.</p>`;
+    listEl.querySelectorAll<HTMLInputElement>("input[data-id]").forEach((box) =>
+      box.addEventListener("change", () => {
+        if (box.checked) selected.add(box.dataset.id!);
+        else selected.delete(box.dataset.id!);
+        render();
+      }),
+    );
+    const sum = titles.filter((t) => selected.has(t.id)).reduce((s, t) => s + Math.round(t.paid_amount * 100), 0);
+    const diff = target - sum;
+    totalEl.innerHTML = `Selecionado: <strong>${formatBRL(sum / 100)}</strong> de ${formatBRL(target / 100)} ${
+      selected.size === 0 ? "" : diff === 0 ? `<span class="badge badge-green">Bate ✓</span>` : `<span class="badge badge-orange">Falta ${formatBRL(diff / 100)}</span>`
+    }`;
+    confirmBtn.disabled = selected.size === 0 || diff !== 0;
+  }
+
+  overlay.querySelector<HTMLInputElement>("#match-search")!.addEventListener("input", (event) => {
+    term = (event.target as HTMLInputElement).value.trim().toLowerCase();
+    render();
+  });
+  confirmBtn.addEventListener("click", async () => {
+    confirmBtn.disabled = true;
+    try {
+      await reconcileTransaction(tx.id, [...selected]);
+      toastSuccess("Lançamento conciliado.");
+      close();
+      onDone();
+    } catch (err) {
+      toastError(friendlyError(err));
+      render();
+    }
+  });
+  render();
 }
 
 // ============================================================ import modal
@@ -771,14 +1001,173 @@ async function openImportModal(onDone: () => void): Promise<void> {
       }
       render();
     }
+    const dates = queue.flatMap((f) => (f.result ? [f.statement!.periodStart!, f.statement!.periodEnd!] : [])).filter(Boolean).sort();
+    let reconciled = 0;
+    if (dates.length) reconciled = (await runAutoMatch(dates[0], dates[dates.length - 1]).catch(() => ({ reconciled: 0 }))).reconciled;
     importing = false;
     finished = true;
     render();
     const inserted = queue.reduce((t, f) => t + (f.result?.inserted_lines ?? 0), 0);
-    toastSuccess(`${inserted} lançamentos novos importados.`);
+    toastSuccess(`${inserted} lançamentos novos importados${reconciled ? ` · ${reconciled} conciliados com o sistema` : ""}.`);
   });
 
   render();
+}
+
+// ======================================================= ERP import modal
+
+// The ERP report covers one empresa (its CNPJ is in the header) and many
+// accounts at once — each title says which. After importing, the
+// automatic pass runs over the report's dates.
+async function openErpImportModal(onDone: () => void): Promise<void> {
+  let accounts: BankAccount[];
+  let entities: FinEntity[];
+  try {
+    [accounts, entities] = await Promise.all([listBankAccounts(), listEntities()]);
+  } catch (err) {
+    toastError(friendlyError(err));
+    return;
+  }
+  let report: ParsedErpReport | null = null;
+  let fileName = "";
+  let parseError = "";
+  let result: (ErpImportResult & { reconciled: number }) | null = null;
+  let busy = false;
+
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay open";
+  overlay.innerHTML = `
+    <div class="modal bank-import-modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <div>
+          <h3>Importar contas pagas do sistema</h3>
+          <p>O "Relatório de titulos pagos" do Átrio, do jeito que ele sai (.xls). A empresa é reconhecida pelo CNPJ do relatório e cada título vai para a conta indicada nele.</p>
+        </div>
+        <button type="button" class="modal-close" aria-label="Fechar">&times;</button>
+      </div>
+      <div class="modal-body">
+        <label class="bank-dropzone" id="erp-dropzone">
+          <input type="file" id="erp-file" accept=".xls,.xlsx" hidden />
+          <span class="bank-dropzone-icon">${ICON_UPLOAD}</span>
+          <strong>Arraste o relatório aqui</strong>
+          <span>ou clique para escolher</span>
+        </label>
+        <div id="erp-summary"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn-outline" id="erp-cancel">Cancelar</button>
+          <button type="button" class="btn-primary" id="erp-confirm" disabled>Importar e conciliar</button>
+        </div>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const summaryEl = overlay.querySelector<HTMLDivElement>("#erp-summary")!;
+  const confirmBtn = overlay.querySelector<HTMLButtonElement>("#erp-confirm")!;
+  const cancelBtn = overlay.querySelector<HTMLButtonElement>("#erp-cancel")!;
+  const dropzone = overlay.querySelector<HTMLLabelElement>("#erp-dropzone")!;
+  const input = overlay.querySelector<HTMLInputElement>("#erp-file")!;
+  const close = () => {
+    overlay.remove();
+    if (result) onDone();
+  };
+  overlay.querySelector(".modal-close")!.addEventListener("click", close);
+  cancelBtn.addEventListener("click", close);
+
+  function render(): void {
+    if (parseError) {
+      summaryEl.innerHTML = `<div class="bank-file-row is-error"><div class="bank-file-main"><strong>${escapeHtml(fileName)}</strong><span class="error">${escapeHtml(parseError)}</span></div></div>`;
+    } else if (report) {
+      const digits = (v: string) => v.replace(/\D/g, "");
+      const entity = entities.find((e) => digits(e.cnpj) === report!.cnpj);
+      const byAccount = new Map<string, { count: number; total: number }>();
+      for (const t of report.titles) {
+        const row = byAccount.get(t.erp_account) ?? { count: 0, total: 0 };
+        row.count += 1;
+        row.total += t.paid_amount;
+        byAccount.set(t.erp_account, row);
+      }
+      const mapped = (erp: string) => accounts.find((a) => a.entity_id === entity?.id && (a.erp_name ?? "").toUpperCase() === erp);
+      summaryEl.innerHTML = `
+        <div class="bank-erp-head">
+          <div><span>Empresa</span><strong>${entity ? `${escapeHtml(entity.code)} — ${escapeHtml(entity.legal_name)}` : `<span class="error">CNPJ ${escapeHtml(report.cnpj)} não cadastrado</span>`}</strong></div>
+          <div><span>Tipo</span><strong>${report.kind === "PAGO" ? "Títulos pagos" : "Títulos recebidos"}</strong></div>
+          <div><span>Período</span><strong>${brDate(report.periodStart)} a ${brDate(report.periodEnd)}</strong></div>
+          <div><span>Títulos</span><strong>${report.titles.length} · ${formatBRL(report.total)}</strong></div>
+        </div>
+        <table class="data-table bank-erp-accounts">
+          <thead><tr><th>Conta no sistema</th><th>Vai para</th><th class="num">Títulos</th><th class="num">Total</th></tr></thead>
+          <tbody>${[...byAccount.entries()]
+            .sort((a, b) => a[0].localeCompare(b[0]))
+            .map(([erp, row]) => {
+              const account = mapped(erp);
+              return `<tr><td>${escapeHtml(erp || "(sem conta)")}</td><td>${account ? `${escapeHtml(account.nickname)} · ${escapeHtml(shortBank(account.bank_name, account.bank_code))}` : `<span class="badge badge-orange">Sem conta ligada</span>`}</td><td class="num">${row.count}</td><td class="num">${formatBRL(row.total)}</td></tr>`;
+            })
+            .join("")}</tbody>
+        </table>
+        ${
+          result
+            ? `<div class="bank-erp-result">
+                <strong>${result.inserted_titles} títulos importados</strong>${result.duplicate_titles ? ` · ${result.duplicate_titles} já existiam` : ""}
+                · <strong>${result.reconciled} lançamentos do banco conciliados automaticamente</strong>
+                ${result.unmapped_accounts.length ? `<p class="error">Contas do sistema sem conta ligada: ${result.unmapped_accounts.map(escapeHtml).join(", ")} — abra a conta certa e use "alterar" ao lado de "no sistema".</p>` : ""}
+              </div>`
+            : [...byAccount.keys()].some((erp) => !mapped(erp))
+              ? `<p class="bank-match-hint">Títulos de conta "sem conta ligada" são importados mesmo assim e entram na conciliação quando a conta for ligada.</p>`
+              : ""
+        }`;
+      confirmBtn.disabled = busy || Boolean(result) || !entity;
+    } else {
+      summaryEl.innerHTML = "";
+      confirmBtn.disabled = true;
+    }
+    confirmBtn.textContent = busy ? "Importando e conciliando..." : "Importar e conciliar";
+    cancelBtn.textContent = result ? "Fechar" : "Cancelar";
+  }
+
+  async function load(file: File | undefined): Promise<void> {
+    if (!file) return;
+    fileName = file.name;
+    parseError = "";
+    report = null;
+    result = null;
+    summaryEl.innerHTML = `<p class="bank-match-hint">Lendo ${escapeHtml(file.name)}...</p>`;
+    try {
+      const { parseErpFile } = await import("../lib/erpParsers");
+      report = parseErpFile(file.name, new Uint8Array(await file.arrayBuffer()));
+    } catch (err) {
+      parseError = (err as Error).message;
+    }
+    render();
+  }
+  input.addEventListener("change", () => {
+    void load(input.files?.[0]);
+    input.value = "";
+  });
+  dropzone.addEventListener("dragover", (event) => {
+    event.preventDefault();
+    dropzone.classList.add("is-over");
+  });
+  dropzone.addEventListener("dragleave", () => dropzone.classList.remove("is-over"));
+  dropzone.addEventListener("drop", (event) => {
+    event.preventDefault();
+    dropzone.classList.remove("is-over");
+    void load(event.dataTransfer?.files?.[0]);
+  });
+
+  confirmBtn.addEventListener("click", async () => {
+    if (!report) return;
+    busy = true;
+    render();
+    try {
+      const imported = await importErpTitles(report, fileName);
+      const matched = await runAutoMatch(report.periodStart!, report.periodEnd!);
+      result = { ...imported, reconciled: matched.reconciled };
+      toastSuccess(`${imported.inserted_titles} títulos importados · ${matched.reconciled} conciliados automaticamente.`);
+    } catch (err) {
+      toastError(friendlyError(err));
+    }
+    busy = false;
+    render();
+  });
 }
 
 // ======================================================= new account modal
