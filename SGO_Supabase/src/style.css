@@ -3232,3 +3232,11 @@ body:has(#timer-dock-mount .timer-dock) .app-shell { padding-bottom:7rem }
   .bank-match-row { grid-template-columns: 20px minmax(0, 1fr) 96px; }
   .bank-match-date { display: none; }
 }
+
+.bank-erp-entity { display: flex; flex-direction: column; gap: 0.35rem; margin-bottom: 0.8rem; font-size: 0.8rem; font-weight: 700; color: var(--heading); }
+.bank-erp-entity small { color: var(--muted); font-weight: 500; }
+.bank-erp-entity select, .bank-erp-select { width: 100%; height: 36px; padding: 0 0.5rem; border: 1px solid var(--border); border-radius: 10px; background: #fff; font-size: 0.8rem; }
+.bank-erp-select.is-missing { border-color: #e8a87c; background: #fff8f1; }
+.bank-erp-accounts td { overflow: visible; }
+.bank-erp-issues { margin: 0.4rem 0 0.6rem; padding: 0.7rem 1rem 0.7rem 1.8rem; border: 1px solid #f3d9b4; border-radius: 12px; background: #fff8ee; color: #8a5a12; font-size: 0.8rem; }
+.bank-erp-ok { margin: 0.4rem 0 0.6rem; color: #1f8a57; font-size: 0.82rem; font-weight: 700; }

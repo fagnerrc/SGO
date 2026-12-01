@@ -893,7 +893,16 @@ async function openImportModal(onDone: () => void): Promise<void> {
   overlay.querySelector(".modal-close")!.addEventListener("click", close);
   cancelBtn.addEventListener("click", close);
 
-  const ready = () => files.filter((f) => f.statement && f.accountId && !f.result);
+  // Why a file can't go to the account picked for it — the file's own
+  // account number disagrees, or the account is fed by the other format.
+  const problem = (f: PendingFile): string | null => {
+    const account = accounts.find((a) => a.id === f.accountId);
+    if (!f.statement || !account) return null;
+    if (!accountMatches(f.statement, account)) return `O arquivo é da conta ${f.statement.accountRef || "?"}, não de ${account.nickname} (${account.account_number}).`;
+    if (account.import_format !== f.statement.format) return `${account.nickname} é importada por ${account.import_format === "ITAU_XLSX" ? "Excel do Itaú" : "OFX"} — este arquivo é de outro formato.`;
+    return null;
+  };
+  const ready = () => files.filter((f) => f.statement && f.accountId && !f.result && !f.error && !problem(f));
 
   function render(): void {
     listEl.innerHTML = files
@@ -932,7 +941,7 @@ async function openImportModal(onDone: () => void): Promise<void> {
                   : ""
             }
           </div>
-          <div class="bank-file-status">${status}</div>
+          <div class="bank-file-status">${!f.result && problem(f) ? `<span class="badge badge-red">Conta errada</span> <span class="error">${escapeHtml(problem(f)!)}</span>` : status}</div>
         </div>`;
       })
       .join("");
@@ -982,15 +991,6 @@ async function openImportModal(onDone: () => void): Promise<void> {
 
   confirmBtn.addEventListener("click", async () => {
     const queue = ready();
-    const wrongFormat = queue.find((f) => {
-      const account = accounts.find((a) => a.id === f.accountId)!;
-      return account.import_format !== f.statement!.format;
-    });
-    if (wrongFormat) {
-      const account = accounts.find((a) => a.id === wrongFormat.accountId)!;
-      toastError(`${account.nickname}: essa conta é importada por ${account.import_format === "ITAU_XLSX" ? "Excel do Itaú" : "OFX"} — "${wrongFormat.file.name}" é de outro formato.`);
-      return;
-    }
     importing = true;
     render();
     for (const f of queue) {
@@ -1017,8 +1017,11 @@ async function openImportModal(onDone: () => void): Promise<void> {
 // ======================================================= ERP import modal
 
 // The ERP report covers one empresa (its CNPJ is in the header) and many
-// accounts at once — each title says which. After importing, the
-// automatic pass runs over the report's dates.
+// accounts at once — each title says which. Nothing is assumed: the
+// person picks the empresa (it has to agree with the report's CNPJ) and
+// confirms, per ERP account name, which bank account it is — pre-filled
+// from what was chosen last time, saved again for next time. After
+// importing, the automatic pass runs over the report's dates.
 async function openErpImportModal(onDone: () => void): Promise<void> {
   let accounts: BankAccount[];
   let entities: FinEntity[];
@@ -1028,9 +1031,13 @@ async function openErpImportModal(onDone: () => void): Promise<void> {
     toastError(friendlyError(err));
     return;
   }
+  const SKIP = "__skip__";
+  const digits = (v: string) => v.replace(/\D/g, "");
   let report: ParsedErpReport | null = null;
   let fileName = "";
   let parseError = "";
+  let entityId = "";
+  const choice = new Map<string, string>(); // ERP account name → bank account id | SKIP | ""
   let result: (ErpImportResult & { reconciled: number }) | null = null;
   let busy = false;
 
@@ -1041,7 +1048,7 @@ async function openErpImportModal(onDone: () => void): Promise<void> {
       <div class="modal-header">
         <div>
           <h3>Importar contas pagas do sistema</h3>
-          <p>O "Relatório de titulos pagos" do Átrio, do jeito que ele sai (.xls). A empresa é reconhecida pelo CNPJ do relatório e cada título vai para a conta indicada nele.</p>
+          <p>O "Relatório de titulos pagos" do Átrio, do jeito que ele sai (.xls). Você confirma a empresa e para qual conta do banco vai cada conta do sistema antes de importar.</p>
         </div>
         <button type="button" class="modal-close" aria-label="Fechar">&times;</button>
       </div>
@@ -1072,53 +1079,115 @@ async function openErpImportModal(onDone: () => void): Promise<void> {
   overlay.querySelector(".modal-close")!.addEventListener("click", close);
   cancelBtn.addEventListener("click", close);
 
+  const accountLabel = (a: BankAccount) => `${a.nickname} · ${shortBank(a.bank_name, a.bank_code)} ${a.account_number}`;
+
+  // Everything that must be true before the import button unlocks.
+  function problems(): string[] {
+    if (!report) return [];
+    const list: string[] = [];
+    const reportEntity = entities.find((e) => digits(e.cnpj) === report!.cnpj);
+    if (!reportEntity) list.push(`O CNPJ do relatório (${report.cnpj}) não é de nenhuma empresa cadastrada.`);
+    if (!entityId) list.push("Escolha a empresa.");
+    else if (reportEntity && entityId !== reportEntity.id) {
+      list.push(`O relatório é da ${reportEntity.code} (CNPJ ${reportEntity.cnpj}), mas a empresa escolhida é outra.`);
+    }
+    const pending = [...choice.entries()].filter(([, v]) => !v).map(([k]) => k || "(sem conta)");
+    if (pending.length) list.push(`Escolha a conta do banco para: ${pending.join(", ")}.`);
+    const used = new Map<string, string>();
+    for (const [erp, id] of choice) {
+      if (!id || id === SKIP) continue;
+      if (used.has(id)) list.push(`"${used.get(id)}" e "${erp}" estão indo para a mesma conta do banco.`);
+      used.set(id, erp);
+    }
+    if (choice.size && [...choice.values()].every((v) => v === SKIP)) list.push("Nenhuma conta marcada para importar.");
+    return list;
+  }
+
   function render(): void {
     if (parseError) {
       summaryEl.innerHTML = `<div class="bank-file-row is-error"><div class="bank-file-main"><strong>${escapeHtml(fileName)}</strong><span class="error">${escapeHtml(parseError)}</span></div></div>`;
-    } else if (report) {
-      const digits = (v: string) => v.replace(/\D/g, "");
-      const entity = entities.find((e) => digits(e.cnpj) === report!.cnpj);
-      const byAccount = new Map<string, { count: number; total: number }>();
-      for (const t of report.titles) {
-        const row = byAccount.get(t.erp_account) ?? { count: 0, total: 0 };
-        row.count += 1;
-        row.total += t.paid_amount;
-        byAccount.set(t.erp_account, row);
-      }
-      const mapped = (erp: string) => accounts.find((a) => a.entity_id === entity?.id && (a.erp_name ?? "").toUpperCase() === erp);
-      summaryEl.innerHTML = `
-        <div class="bank-erp-head">
-          <div><span>Empresa</span><strong>${entity ? `${escapeHtml(entity.code)} — ${escapeHtml(entity.legal_name)}` : `<span class="error">CNPJ ${escapeHtml(report.cnpj)} não cadastrado</span>`}</strong></div>
-          <div><span>Tipo</span><strong>${report.kind === "PAGO" ? "Títulos pagos" : "Títulos recebidos"}</strong></div>
-          <div><span>Período</span><strong>${brDate(report.periodStart)} a ${brDate(report.periodEnd)}</strong></div>
-          <div><span>Títulos</span><strong>${report.titles.length} · ${formatBRL(report.total)}</strong></div>
-        </div>
-        <table class="data-table bank-erp-accounts">
-          <thead><tr><th>Conta no sistema</th><th>Vai para</th><th class="num">Títulos</th><th class="num">Total</th></tr></thead>
-          <tbody>${[...byAccount.entries()]
-            .sort((a, b) => a[0].localeCompare(b[0]))
-            .map(([erp, row]) => {
-              const account = mapped(erp);
-              return `<tr><td>${escapeHtml(erp || "(sem conta)")}</td><td>${account ? `${escapeHtml(account.nickname)} · ${escapeHtml(shortBank(account.bank_name, account.bank_code))}` : `<span class="badge badge-orange">Sem conta ligada</span>`}</td><td class="num">${row.count}</td><td class="num">${formatBRL(row.total)}</td></tr>`;
-            })
-            .join("")}</tbody>
-        </table>
-        ${
-          result
-            ? `<div class="bank-erp-result">
-                <strong>${result.inserted_titles} títulos importados</strong>${result.duplicate_titles ? ` · ${result.duplicate_titles} já existiam` : ""}
-                · <strong>${result.reconciled} lançamentos do banco conciliados automaticamente</strong>
-                ${result.unmapped_accounts.length ? `<p class="error">Contas do sistema sem conta ligada: ${result.unmapped_accounts.map(escapeHtml).join(", ")} — abra a conta certa e use "alterar" ao lado de "no sistema".</p>` : ""}
-              </div>`
-            : [...byAccount.keys()].some((erp) => !mapped(erp))
-              ? `<p class="bank-match-hint">Títulos de conta "sem conta ligada" são importados mesmo assim e entram na conciliação quando a conta for ligada.</p>`
-              : ""
-        }`;
-      confirmBtn.disabled = busy || Boolean(result) || !entity;
-    } else {
+      confirmBtn.disabled = true;
+      return;
+    }
+    if (!report) {
       summaryEl.innerHTML = "";
       confirmBtn.disabled = true;
+      return;
     }
+    const byAccount = new Map<string, { count: number; total: number }>();
+    for (const t of report.titles) {
+      const row = byAccount.get(t.erp_account) ?? { count: 0, total: 0 };
+      row.count += 1;
+      row.total += t.paid_amount;
+      byAccount.set(t.erp_account, row);
+    }
+    const entityAccounts = accounts.filter((a) => a.entity_id === entityId && a.active);
+    const issues = problems();
+    const locked = busy || Boolean(result);
+    summaryEl.innerHTML = `
+      <div class="bank-erp-head">
+        <div><span>Arquivo</span><strong title="${escapeHtml(fileName)}">${escapeHtml(fileName)}</strong></div>
+        <div><span>Tipo</span><strong>${report.kind === "PAGO" ? "Títulos pagos" : "Títulos recebidos"}</strong></div>
+        <div><span>Período</span><strong>${brDate(report.periodStart)} a ${brDate(report.periodEnd)}</strong></div>
+        <div><span>Títulos</span><strong>${report.titles.length} · ${formatBRL(report.total)}</strong></div>
+      </div>
+      <label class="bank-erp-entity">
+        <span>Empresa do relatório <small>(no arquivo: ${escapeHtml(report.companyName)} · CNPJ ${escapeHtml(report.cnpj)})</small></span>
+        <select id="erp-entity" ${locked ? "disabled" : ""}>
+          <option value="">Escolha a empresa...</option>
+          ${entities.map((e) => `<option value="${e.id}"${e.id === entityId ? " selected" : ""}>${escapeHtml(e.code)} — ${escapeHtml(e.legal_name)} (${escapeHtml(e.cnpj)})</option>`).join("")}
+        </select>
+      </label>
+      ${
+        entityId
+          ? `<table class="data-table bank-erp-accounts">
+        <thead><tr><th>Conta no sistema</th><th class="num">Títulos</th><th class="num">Total</th><th>Vai para a conta do banco</th></tr></thead>
+        <tbody>${[...byAccount.entries()]
+          .sort((a, b) => a[0].localeCompare(b[0]))
+          .map(
+            ([erp, row]) => `<tr>
+            <td><strong>${escapeHtml(erp || "(sem conta)")}</strong></td>
+            <td class="num">${row.count}</td>
+            <td class="num">${formatBRL(row.total)}</td>
+            <td><select data-erp="${escapeHtml(erp)}" class="bank-erp-select${choice.get(erp) ? "" : " is-missing"}" ${locked ? "disabled" : ""}>
+              <option value="">Escolha...</option>
+              ${entityAccounts.map((a) => `<option value="${a.id}"${choice.get(erp) === a.id ? " selected" : ""}>${escapeHtml(accountLabel(a))}</option>`).join("")}
+              <option value="${SKIP}"${choice.get(erp) === SKIP ? " selected" : ""}>Não importar esta conta</option>
+            </select></td>
+          </tr>`,
+          )
+          .join("")}</tbody>
+      </table>`
+          : ""
+      }
+      ${
+        result
+          ? `<div class="bank-erp-result">
+              <strong>${result.inserted_titles} títulos importados</strong>${result.duplicate_titles ? ` · ${result.duplicate_titles} já existiam` : ""}
+              · <strong>${result.reconciled} lançamentos do banco conciliados automaticamente</strong>
+            </div>`
+          : issues.length
+            ? `<ul class="bank-erp-issues">${issues.map((i) => `<li>${escapeHtml(i)}</li>`).join("")}</ul>`
+            : `<p class="bank-erp-ok">Tudo conferido — pode importar.</p>`
+      }`;
+
+    summaryEl.querySelector<HTMLSelectElement>("#erp-entity")?.addEventListener("change", (event) => {
+      entityId = (event.target as HTMLSelectElement).value;
+      // Pre-fill from the accounts' saved ERP names, within this empresa only.
+      choice.clear();
+      for (const erp of byAccount.keys()) {
+        const saved = accounts.find((a) => a.entity_id === entityId && a.active && (a.erp_name ?? "").toUpperCase() === erp);
+        choice.set(erp, saved?.id ?? "");
+      }
+      render();
+    });
+    summaryEl.querySelectorAll<HTMLSelectElement>("select[data-erp]").forEach((sel) =>
+      sel.addEventListener("change", () => {
+        choice.set(sel.dataset.erp!, sel.value);
+        render();
+      }),
+    );
+    confirmBtn.disabled = locked || issues.length > 0;
     confirmBtn.textContent = busy ? "Importando e conciliando..." : "Importar e conciliar";
     cancelBtn.textContent = result ? "Fechar" : "Cancelar";
   }
@@ -1129,6 +1198,8 @@ async function openErpImportModal(onDone: () => void): Promise<void> {
     parseError = "";
     report = null;
     result = null;
+    entityId = "";
+    choice.clear();
     summaryEl.innerHTML = `<p class="bank-match-hint">Lendo ${escapeHtml(file.name)}...</p>`;
     try {
       const { parseErpFile } = await import("../lib/erpParsers");
@@ -1154,11 +1225,23 @@ async function openErpImportModal(onDone: () => void): Promise<void> {
   });
 
   confirmBtn.addEventListener("click", async () => {
-    if (!report) return;
+    if (!report || problems().length) return;
     busy = true;
     render();
     try {
-      const imported = await importErpTitles(report, fileName);
+      // Save the confirmed mapping first, so the import files every title
+      // under the account chosen here. An ERP name now pointing somewhere
+      // else is cleared from the account that had it before.
+      for (const [erp, id] of choice) {
+        if (!id || id === SKIP) continue;
+        const previous = accounts.find((a) => a.entity_id === entityId && (a.erp_name ?? "").toUpperCase() === erp && a.id !== id);
+        if (previous) await setAccountErpName(previous.id, "");
+        const target = accounts.find((a) => a.id === id)!;
+        if ((target.erp_name ?? "").toUpperCase() !== erp) await setAccountErpName(id, erp);
+      }
+      accounts = await listBankAccounts();
+      const included = { ...report, titles: report.titles.filter((t) => choice.get(t.erp_account) && choice.get(t.erp_account) !== SKIP) };
+      const imported = await importErpTitles(included, fileName);
       const matched = await runAutoMatch(report.periodStart!, report.periodEnd!);
       result = { ...imported, reconciled: matched.reconciled };
       toastSuccess(`${imported.inserted_titles} títulos importados · ${matched.reconciled} conciliados automaticamente.`);
