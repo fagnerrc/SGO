@@ -24,3 +24,6 @@ venv/
 # Sistema
 .DS_Store
 Thumbs.db
+
+# Extratos bancários e planilhas financeiras reais - NUNCA versionar
+extratos/

@@ -17,6 +17,7 @@ import { renderRoutines } from "./views/routines";
 import { renderPresence } from "./views/presence";
 import { renderTeams } from "./views/teams";
 import { renderTeamDetail } from "./views/teamDetail";
+import { renderBankAccount, renderBankOverview } from "./views/bank";
 
 // Deliberately minimal hash router — no SPA framework, matching the old
 // system's plain-JS approach (see SGO_Supabase_Migration_Prompt.md section
@@ -129,6 +130,21 @@ function route(root: HTMLElement): void {
   if (teamMatch) {
     renderTeamDetail(root, teamMatch[1], () => {
       location.hash = "#/teams";
+    });
+    return;
+  }
+
+  if (hash === "#/conciliacao") {
+    renderBankOverview(root, (accountId) => {
+      location.hash = `#/conciliacao/${accountId}`;
+    });
+    return;
+  }
+
+  const bankAccountMatch = hash.match(/^#\/conciliacao\/(.+)$/);
+  if (bankAccountMatch) {
+    renderBankAccount(root, bankAccountMatch[1], () => {
+      location.hash = "#/conciliacao";
     });
     return;
   }
