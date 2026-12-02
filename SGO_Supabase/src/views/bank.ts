@@ -42,7 +42,7 @@ import {
   type FinEntity,
 } from "../lib/bank";
 import { explainUnmatched, type MatchHint } from "../lib/bankMatching";
-import { accountMatches, parseStatementFile, type ParsedStatement } from "../lib/bankParsers";
+import { FORMAT_LABEL, accountMatches, parseStatementFile, type ParsedStatement } from "../lib/bankParsers";
 import type { ParsedErpReport } from "../lib/erpParsers";
 import { openFormModal } from "./modal";
 import { renderNav } from "./nav";
@@ -1100,13 +1100,13 @@ async function openImportModal(onDone: () => void): Promise<void> {
       <div class="modal-header">
         <div>
           <h3>Importar extratos</h3>
-          <p>Itaú: Excel "Extrato Lançamentos" · BB e Bradesco: OFX. Pode soltar vários arquivos de uma vez — a conta de cada um é reconhecida sozinha.</p>
+          <p>Itaú: Excel "Extrato Lançamentos" (.xlsx) · Bradesco: Excel do extrato (.xls) · BB: OFX. Pode soltar vários arquivos de uma vez — a conta de cada um é reconhecida sozinha.</p>
         </div>
         <button type="button" class="modal-close" aria-label="Fechar">&times;</button>
       </div>
       <div class="modal-body">
         <label class="bank-dropzone" id="dropzone">
-          <input type="file" id="file-input" multiple accept=".xlsx,.ofx,.OFX" hidden />
+          <input type="file" id="file-input" multiple accept=".xlsx,.xls,.XLS,.ofx,.OFX" hidden />
           <span class="bank-dropzone-icon">${ICON_UPLOAD}</span>
           <strong>Arraste os arquivos aqui</strong>
           <span>ou clique para escolher</span>
@@ -1139,7 +1139,7 @@ async function openImportModal(onDone: () => void): Promise<void> {
     const account = accounts.find((a) => a.id === f.accountId);
     if (!f.statement || !account) return null;
     if (!accountMatches(f.statement, account)) return `O arquivo é da conta ${f.statement.accountRef || "?"}, não de ${account.nickname} (${account.account_number}).`;
-    if (account.import_format !== f.statement.format) return `${account.nickname} é importada por ${account.import_format === "ITAU_XLSX" ? "Excel do Itaú" : "OFX"} — este arquivo é de outro formato.`;
+    if (account.import_format !== f.statement.format) return `${account.nickname} é importada por ${FORMAT_LABEL[account.import_format]} — este arquivo é de outro formato.`;
     return null;
   };
   const ready = () => files.filter((f) => f.statement && f.accountId && !f.result && !f.error && !problem(f));
@@ -1202,7 +1202,7 @@ async function openImportModal(onDone: () => void): Promise<void> {
     for (const file of Array.from(list)) {
       const entry: PendingFile = { file, statement: null, error: null, accountId: null, result: null, resultError: null };
       try {
-        entry.statement = parseStatementFile(file.name, new Uint8Array(await file.arrayBuffer()));
+        entry.statement = await parseStatementFile(file.name, new Uint8Array(await file.arrayBuffer()));
         const matches = accounts.filter((a) => a.active && accountMatches(entry.statement!, a));
         if (matches.length === 1) entry.accountId = matches[0].id;
         if (entry.statement.lines.length === 0) entry.error = "Nenhum lançamento encontrado no arquivo.";

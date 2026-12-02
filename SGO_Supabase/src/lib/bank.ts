@@ -4,7 +4,7 @@
 // bankParsers.ts (pure, no I/O).
 
 import { matchTitles, type MatchBankLine, type MatchTitle } from "./bankMatching";
-import type { ParsedStatement } from "./bankParsers";
+import type { ParsedStatement, StatementFormat } from "./bankParsers";
 import type { ParsedErpReport } from "./erpParsers";
 import { getClient, throwSupabaseError } from "./supabase";
 
@@ -23,7 +23,7 @@ export interface BankAccount {
   bank_name: string;
   agency: string;
   account_number: string;
-  import_format: "ITAU_XLSX" | "OFX";
+  import_format: StatementFormat;
   erp_name: string | null;
   base_balance: number | null;
   base_date: string | null;
@@ -37,7 +37,7 @@ export interface BankAccountOverview {
   bank_name: string;
   agency: string;
   account_number: string;
-  import_format: "ITAU_XLSX" | "OFX";
+  import_format: StatementFormat;
   active: boolean;
   erp_name: string | null;
   opening_balance: number | null;
@@ -205,7 +205,7 @@ export interface BankAccountInput {
   bankName: string;
   agency: string;
   accountNumber: string;
-  importFormat: "ITAU_XLSX" | "OFX";
+  importFormat: StatementFormat;
 }
 
 export const createBankAccount = (input: BankAccountInput) =>
@@ -224,10 +224,10 @@ export const updateBankAccount = (accountId: string, nickname: string, active: b
 
 // Banks offered when registering an account — the code is what
 // accountMatches() compares against the statement's own bank id.
-export const BANKS: { code: string; name: string; format: "ITAU_XLSX" | "OFX" }[] = [
+export const BANKS: { code: string; name: string; format: StatementFormat }[] = [
   { code: "341", name: "Itaú", format: "ITAU_XLSX" },
   { code: "1", name: "Banco do Brasil", format: "OFX" },
-  { code: "237", name: "Bradesco", format: "OFX" },
+  { code: "237", name: "Bradesco", format: "BRADESCO_XLS" },
   { code: "104", name: "Caixa", format: "OFX" },
   { code: "33", name: "Santander", format: "OFX" },
   { code: "756", name: "Sicoob", format: "OFX" },

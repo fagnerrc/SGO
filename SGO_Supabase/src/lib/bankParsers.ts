@@ -29,8 +29,16 @@ export interface BalanceCheck {
   note: string;
 }
 
+export type StatementFormat = "ITAU_XLSX" | "OFX" | "BRADESCO_XLS";
+
+export const FORMAT_LABEL: Record<StatementFormat, string> = {
+  ITAU_XLSX: "Excel do Itaú",
+  OFX: "OFX",
+  BRADESCO_XLS: "Excel do Bradesco",
+};
+
 export interface ParsedStatement {
-  format: "ITAU_XLSX" | "OFX";
+  format: StatementFormat;
   bankCode: string; // "341", "1", "237" — leading zeros stripped
   agency: string;
   accountRef: string; // account identifier exactly as the file states it
@@ -374,9 +382,116 @@ export function parseOfx(text: string): ParsedStatement {
   };
 }
 
+// ------------------------------------------------------- Bradesco Excel
+
+export function isBradescoXls(rows: unknown[][]): boolean {
+  const top = rows.slice(0, 12).map((r) => (r ?? []).map((c) => String(c ?? "")).join(" ")).join(" ");
+  return /Bradesco/i.test(top) && /Extrato de:\s*Ag[êe]ncia:/i.test(top);
+}
+
+// Bradesco Net Empresa's .xls ("Extrato Mensal / Por Período"). Unlike its
+// OFX it states the previous balance and the balance after EVERY line, so
+// each line is verified — on November/2026 the OFX-derived opening was
+// R$ 0,19 off (its ledger balance included Invest Fácil yield not yet
+// posted); this file's own numbers are exact.
+//
+// Layout: header "Data | Lançamento | Dcto. | Crédito | Débito | Saldo",
+// a SALDO ANTERIOR row, the lines, a "Total" row — then the same again
+// under "Últimos Lançamentos" (continuing from where the first stopped),
+// and finally "Saldos Invest Fácil / Plus", a different table (Data |
+// Histórico | Valor) that's ignored. Débito values come already negative.
+export function parseBradescoRows(rows: unknown[][]): ParsedStatement {
+  const text = (v: unknown) => String(v ?? "").trim();
+  const header = rows.map((r) => text(r?.[0])).find((c) => /Extrato de:/i.test(c)) ?? "";
+  const agency = header.match(/Ag[êe]ncia:\s*([\d-]+)/i)?.[1] ?? "";
+  const accountRef = header.match(/Conta:\s*([\d-]+)/i)?.[1] ?? "";
+
+  const raw: Omit<StatementLine, "dedupe_key">[] = [];
+  let inSection = false;
+  let openingBalance: number | null = null;
+  let openingDate: string | null = null;
+  let running: number | null = null;
+  let linesChecked = 0;
+  const divergences: string[] = [];
+  const days = new Set<string>();
+
+  for (const row of rows) {
+    const first = text(row?.[0]);
+    const label = text(row?.[1]);
+    if (first === "Data") {
+      // Only the statement tables carry a "Saldo" column; the Invest Fácil
+      // summary at the end doesn't, and must not be read as movements.
+      inSection = (row ?? []).some((c) => /^Saldo/i.test(text(c))) && /Lan[çc]amento/i.test(label);
+      continue;
+    }
+    if (!inSection) continue;
+    if (/^Total/i.test(first)) {
+      inSection = false;
+      continue;
+    }
+    const date = parseBrDate(first);
+    if (!date) continue;
+    const balance = parseAmount(row?.[5]);
+
+    if (normalizeText(label).startsWith("SALDO ANTERIOR")) {
+      if (openingBalance === null) {
+        openingBalance = balance;
+        openingDate = date;
+        running = balance;
+      } else if (balance !== null && running !== null && Math.abs(round2(running) - balance) > 0.009) {
+        divergences.push(`continuação em ${first}: calculado ${round2(running).toFixed(2)}, banco ${balance.toFixed(2)}`);
+      }
+      continue;
+    }
+    const credit = parseAmount(row?.[3]);
+    const debit = parseAmount(row?.[4]);
+    const amount = credit ?? (debit === null ? null : -Math.abs(debit));
+    if (amount === null) continue;
+
+    raw.push({ posted_on: date, description: label.replace(/\s+/g, " "), counterparty_name: "", counterparty_doc: "", amount: round2(amount) });
+    if (running !== null) {
+      running += amount;
+      if (balance !== null) {
+        linesChecked += 1;
+        days.add(date);
+        if (Math.abs(round2(running) - balance) > 0.009) divergences.push(`${first} ${label}: calculado ${round2(running).toFixed(2)}, banco ${balance.toFixed(2)}`);
+      }
+    }
+  }
+
+  const lines = assignDedupeKeys(raw);
+  const period = periodOf(lines);
+  const ok = openingBalance === null ? null : divergences.length === 0;
+  return {
+    format: "BRADESCO_XLS",
+    bankCode: "237",
+    agency: stripLeadingZeros(digitsOnly(agency)),
+    accountRef,
+    holderName: "",
+    lines,
+    periodStart: period.start,
+    periodEnd: period.end,
+    openingBalance,
+    openingDate,
+    closingBalance: running === null ? null : round2(running),
+    balanceCheck: {
+      ok,
+      daysChecked: days.size,
+      note:
+        ok === null
+          ? "Arquivo sem SALDO ANTERIOR — não foi possível conferir os saldos."
+          : ok
+            ? `Saldo conferido em todos os ${linesChecked} lançamentos (${days.size} dias).`
+            : `Diferença de saldo — ${divergences.slice(0, 3).join("; ")}`,
+    },
+  };
+}
+
 // ------------------------------------------------------- dispatch
 
-export function parseStatementFile(fileName: string, data: Uint8Array): ParsedStatement {
+// Async only because the legacy .xls reader (SheetJS) is loaded on demand —
+// it's large and only Bradesco needs it.
+export async function parseStatementFile(fileName: string, data: Uint8Array): Promise<ParsedStatement> {
   const lower = fileName.toLowerCase();
   if (lower.endsWith(".ofx")) {
     const text = decodeOfx(data);
@@ -385,11 +500,17 @@ export function parseStatementFile(fileName: string, data: Uint8Array): ParsedSt
   }
   if (lower.endsWith(".xlsx")) {
     const rows = readXlsxRows(data);
-    if (!isItauXlsx(rows)) throw new Error("Planilha não reconhecida — por enquanto o Excel aceito é o \"Extrato Lançamentos\" do Itaú.");
+    if (!isItauXlsx(rows)) throw new Error("Planilha não reconhecida — o Excel aceito é o \"Extrato Lançamentos\" do Itaú (.xlsx) ou o extrato do Bradesco (.xls).");
     return parseItauXlsx(rows);
   }
-  if (lower.endsWith(".xls")) throw new Error("Excel antigo (.xls) não é aceito — para Bradesco e BB, use o OFX.");
-  throw new Error("Formato não aceito. Use o Excel do Itaú (.xlsx) ou OFX.");
+  if (lower.endsWith(".xls")) {
+    const { read, utils } = await import("xlsx");
+    const workbook = read(data, { type: "array" });
+    const rows = utils.sheet_to_json<unknown[]>(workbook.Sheets[workbook.SheetNames[0]], { header: 1, raw: false, defval: null });
+    if (!isBradescoXls(rows)) throw new Error("Planilha .xls não reconhecida — o .xls aceito é o extrato do Bradesco Net Empresa. Para o BB, use o OFX.");
+    return parseBradescoRows(rows);
+  }
+  throw new Error("Formato não aceito. Use o Excel do Itaú (.xlsx), o Excel do Bradesco (.xls) ou OFX.");
 }
 
 // Which registered account a statement belongs to. Banks disagree on how
