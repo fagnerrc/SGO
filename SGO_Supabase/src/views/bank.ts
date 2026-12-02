@@ -57,6 +57,23 @@ const STATUS_BADGE: Record<BankTransaction["status"], string> = {
   IGNORADO: "badge-gray",
 };
 
+const STATUS_PLURAL: Record<BankTransaction["status"], string> = {
+  PENDENTE: "Pendentes",
+  CONCILIADO: "Conciliados",
+  TRANSFERENCIA: "Transferências",
+  IGNORADO: "Ignorados",
+};
+const svg = (body: string) =>
+  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
+const STATUS_ICON: Record<BankTransaction["status"], string> = {
+  PENDENTE: svg('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
+  CONCILIADO: svg('<path d="M20 6 9 17l-5-5"/>'),
+  TRANSFERENCIA: svg('<path d="M7 4 3 8l4 4"/><path d="M3 8h14"/><path d="m17 20 4-4-4-4"/><path d="M21 16H7"/>'),
+  IGNORADO: svg('<circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/>'),
+};
+const ICON_DOC = svg('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8"/><path d="M8 17h5"/>');
+const ICON_SEARCH = svg('<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>');
+
 const BANK_SHORT: Record<string, string> = { "341": "Itaú", "1": "BB", "237": "Bradesco" };
 
 // Remembered per tab so going into an account and back keeps the month.
@@ -438,6 +455,7 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
 
   let filter: "TODOS" | BankTransaction["status"] = "TODOS";
   let search = "";
+  let view: "BANCO" | "SISTEMA" = "BANCO";
 
   async function renderPage(): Promise<void> {
     let transactions: BankTransaction[];
@@ -493,117 +511,163 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
             .includes(term)),
     );
 
-    const titlesSummary = (titles: ErpTitleRow[]) => {
-      const names = titles.slice(0, 2).map((x) => escapeHtml(x.description || x.party)).join(" · ");
-      return `<span class="bank-linked">✓ ${titles.length === 1 ? "1 título" : `${titles.length} títulos`} do sistema</span> ${names}${titles.length > 2 ? ` · +${titles.length - 2}` : ""}`;
+    const percent = counts.TODOS ? Math.round(((counts.TODOS - counts.PENDENTE) / counts.TODOS) * 100) : 0;
+    const openTotal = openTitles.reduce((s, t) => s + t.paid_amount, 0);
+    const dayLabel = (iso: string) => {
+      const label = new Date(`${iso}T12:00:00`).toLocaleDateString("pt-BR", { weekday: "short", day: "2-digit", month: "short" });
+      return label.charAt(0).toUpperCase() + label.slice(1).replace(/\./g, "");
+    };
+    const byDay = new Map<string, BankTransaction[]>();
+    for (const t of visible) byDay.set(t.posted_on, [...(byDay.get(t.posted_on) ?? []), t]);
+
+    const txRow = (t: BankTransaction) => {
+      const pair = t.transfer_pair_id ? pairs.get(t.transfer_pair_id) : undefined;
+      const linked = titlesByTx.get(t.id) ?? [];
+      const name = t.counterparty_name || t.description;
+      const meta: string[] = [];
+      if (t.counterparty_name) meta.push(escapeHtml(t.description));
+      if (t.counterparty_doc) meta.push(escapeHtml(t.counterparty_doc));
+      const tags: string[] = [];
+      if (t.status === "TRANSFERENCIA" && pair) tags.push(`<span class="bk-tag bk-tag-blue">${t.amount < 0 ? "Para" : "De"} ${escapeHtml(accountName(pair.account_id))}</span>`);
+      if (linked.length) tags.push(`<button type="button" class="bk-tag bk-tag-green" data-expand="${t.id}">✓ ${linked.length === 1 ? "1 título" : `${linked.length} títulos`} do sistema ▾</button>`);
+      if (t.status === "IGNORADO" && t.note) tags.push(`<span class="bk-tag bk-tag-gray">Ignorado: ${escapeHtml(t.note)}</span>`);
+      const actions =
+        t.status === "PENDENTE"
+          ? `<button type="button" class="bk-btn bk-btn-primary" data-match="${t.id}">Conciliar</button><button type="button" class="bk-btn bk-btn-ghost" data-ignore="${t.id}">Ignorar</button>`
+          : linked.length
+            ? `<button type="button" class="bk-btn bk-btn-ghost" data-unmatch="${t.id}">Desfazer</button>`
+            : t.status === "TRANSFERENCIA"
+              ? `<button type="button" class="bk-btn bk-btn-ghost" data-match="${t.id}">Ligar título</button><button type="button" class="bk-btn bk-btn-ghost" data-undo="${t.id}">Desfazer</button>`
+              : t.status === "IGNORADO"
+                ? `<button type="button" class="bk-btn bk-btn-ghost" data-undo="${t.id}">Desfazer</button>`
+                : "";
+      return `
+        <div class="bk-row bk-${t.status.toLowerCase()}">
+          <span class="bk-icon" title="${STATUS_LABEL[t.status]}">${STATUS_ICON[t.status]}</span>
+          <div class="bk-main">
+            <div class="bk-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
+            <div class="bk-meta">${meta.join(" · ")}</div>
+            ${tags.length ? `<div class="bk-tags">${tags.join("")}</div>` : ""}
+          </div>
+          <div class="bk-amount">
+            <strong class="${amountClass(t.amount)}">${formatBRL(t.amount)}</strong>
+            <small>saldo ${formatBRL(balances.get(t.id) ?? null)}</small>
+          </div>
+          <div class="bk-actions">${actions}</div>
+          ${
+            linked.length
+              ? `<div class="bk-linked" id="linked-${t.id}" hidden>
+                  ${linked
+                    .map(
+                      (x) => `<div class="bk-linked-row"><span>${escapeHtml(x.description || x.party)}<small>${escapeHtml(x.party)} · doc ${escapeHtml(x.document)} · ${escapeHtml(x.payment_method)}</small></span><strong>${formatBRL(x.paid_amount)}</strong></div>`,
+                    )
+                    .join("")}
+                </div>`
+              : ""
+          }
+        </div>`;
     };
 
+    const titleRow = (t: ErpTitleRow) => `
+      <div class="bk-row bk-title">
+        <span class="bk-icon" title="Sem lançamento no banco">${ICON_DOC}</span>
+        <div class="bk-main">
+          <div class="bk-name" title="${escapeHtml(t.description || t.party)}">${escapeHtml(t.description || t.party)}</div>
+          <div class="bk-meta">${escapeHtml(t.party)} · ${escapeHtml(t.payment_method)} · doc ${escapeHtml(t.document)} · título ${escapeHtml(t.numero)}/${escapeHtml(t.seq)}</div>
+        </div>
+        <div class="bk-amount"><strong class="${t.kind === "PAGO" ? "bank-amount-neg" : "bank-amount-pos"}">${formatBRL(t.kind === "PAGO" ? -t.paid_amount : t.paid_amount)}</strong><small>${t.kind === "PAGO" ? "pago" : "recebido"} em ${brDate(t.paid_on).slice(0, 5)}</small></div>
+        <div class="bk-actions"><button type="button" class="bk-btn bk-btn-ghost" data-ignore-title="${t.id}">Ignorar</button></div>
+      </div>`;
+
+    const titlesByDay = new Map<string, ErpTitleRow[]>();
+    for (const t of openTitles) titlesByDay.set(t.paid_on, [...(titlesByDay.get(t.paid_on) ?? []), t]);
+
     shell.innerHTML = `
-      <button id="back-btn" class="link-button" style="margin-bottom:0.6rem">&larr; Todas as contas</button>
-      <header class="app-header">
+      <button id="back-btn" class="link-button bk-back">&larr; Todas as contas</button>
+      <header class="bk-header">
         <div>
           <span class="eyebrow">${escapeHtml(entity?.code ?? "")} · ${escapeHtml(entity?.legal_name ?? "")}</span>
           <h1>${escapeHtml(account.nickname)} <span class="bank-chip">${escapeHtml(shortBank(account.bank_name, account.bank_code))}</span></h1>
-          <p class="dashboard-subtitle">Agência ${escapeHtml(account.agency)} · Conta ${escapeHtml(account.account_number)} · extrato por ${account.import_format === "ITAU_XLSX" ? "Excel do Itaú" : "OFX"} ·
-            no sistema: <strong>${escapeHtml(account.erp_name ?? "não definido")}</strong> <button type="button" id="erp-name-btn" class="link-button">alterar</button></p>
+          <p>Ag ${escapeHtml(account.agency)} · CC ${escapeHtml(account.account_number)} · no sistema: <strong>${escapeHtml(account.erp_name ?? "não definido")}</strong> <button type="button" id="erp-name-btn" class="link-button">alterar</button></p>
         </div>
-        <div class="app-header-actions">
-          <button type="button" id="import-btn" class="btn-primary">${ICON_UPLOAD} Importar extrato</button>
-        </div>
+        <button type="button" id="import-btn" class="btn-primary bk-import">${ICON_UPLOAD} Importar extrato</button>
       </header>
 
-      <div class="month-nav">
-        <button type="button" id="prev-month-btn" class="month-nav-btn" aria-label="Mês anterior">&larr;</button>
-        <span class="month-nav-label">${monthLabel(selectedMonth)}</span>
-        <button type="button" id="next-month-btn" class="month-nav-btn" aria-label="Próximo mês">&rarr;</button>
+      <section class="bk-summary card">
+        <div class="bk-summary-top">
+          <div class="month-nav">
+            <button type="button" id="prev-month-btn" class="month-nav-btn" aria-label="Mês anterior">&larr;</button>
+            <span class="month-nav-label">${monthLabel(selectedMonth)}</span>
+            <button type="button" id="next-month-btn" class="month-nav-btn" aria-label="Próximo mês">&rarr;</button>
+          </div>
+          <div class="bk-flow">
+            <div><span>Saldo inicial</span><strong>${formatBRL(overview?.opening_balance ?? null)}</strong></div>
+            <i>+</i>
+            <div><span>Entradas</span><strong class="bank-amount-pos">${formatBRL((overview?.credits ?? 0) + (overview?.transfers_in ?? 0))}</strong></div>
+            <i>−</i>
+            <div><span>Saídas</span><strong class="bank-amount-neg">${formatBRL(Math.abs((overview?.debits ?? 0) + (overview?.transfers_out ?? 0)))}</strong></div>
+            <i>=</i>
+            <div class="bk-flow-final"><span>Saldo final</span><strong>${formatBRL(overview?.closing_balance ?? null)}</strong></div>
+          </div>
+        </div>
+        <div class="bk-progress-wrap">
+          <div class="bk-progress-label"><strong>${percent}% conciliado</strong> <span>${counts.TODOS - counts.PENDENTE} de ${counts.TODOS} lançamentos resolvidos</span></div>
+          <div class="bk-progress">
+            <i class="bk-seg-conciliado" style="width:${counts.TODOS ? (counts.CONCILIADO / counts.TODOS) * 100 : 0}%"></i>
+            <i class="bk-seg-transferencia" style="width:${counts.TODOS ? (counts.TRANSFERENCIA / counts.TODOS) * 100 : 0}%"></i>
+            <i class="bk-seg-ignorado" style="width:${counts.TODOS ? (counts.IGNORADO / counts.TODOS) * 100 : 0}%"></i>
+          </div>
+        </div>
+      </section>
+
+      <div class="bk-views">
+        <button type="button" class="bk-view${view === "BANCO" ? " active" : ""}" data-view="BANCO">
+          ${ICON_BANK}<span><strong>Extrato do banco</strong><small>${counts.TODOS} lançamentos · ${counts.PENDENTE} pendentes</small></span>
+        </button>
+        <button type="button" class="bk-view${view === "SISTEMA" ? " active" : ""}" data-view="SISTEMA">
+          ${ICON_DOC}<span><strong>No sistema, sem banco</strong><small>${openTitles.length} ${openTitles.length === 1 ? "título" : "títulos"} · ${formatBRL(openTotal)}</small></span>
+          ${openTitles.length ? `<em>${openTitles.length}</em>` : ""}
+        </button>
       </div>
 
-      <div class="kpi-grid">
-        <article class="kpi-tile tile-lavender"><span class="kpi-label">Saldo inicial</span><div class="kpi-value bank-kpi-money">${formatBRL(overview?.opening_balance ?? null)}</div><div class="kpi-sub">fim do mês anterior</div></article>
-        <article class="kpi-tile tile-mint"><span class="kpi-label">Entradas</span><div class="kpi-value bank-kpi-money">${formatBRL((overview?.credits ?? 0) + (overview?.transfers_in ?? 0))}</div><div class="kpi-sub">${formatBRL(overview?.transfers_in ?? 0)} de transferências</div></article>
-        <article class="kpi-tile tile-pink"><span class="kpi-label">Saídas</span><div class="kpi-value bank-kpi-money">${formatBRL(Math.abs((overview?.debits ?? 0) + (overview?.transfers_out ?? 0)))}</div><div class="kpi-sub">${formatBRL(Math.abs(overview?.transfers_out ?? 0))} de transferências</div></article>
-        <article class="kpi-tile tile-blue"><span class="kpi-label">Saldo final</span><div class="kpi-value bank-kpi-money">${formatBRL(overview?.closing_balance ?? null)}</div><div class="kpi-sub">${counts.PENDENTE} pendentes no banco · ${openTitles.length} no sistema</div></article>
+      ${
+        view === "BANCO"
+          ? `
+      <div class="bk-toolbar">
+        <div class="bk-search">${ICON_SEARCH}<input id="tx-search" type="search" placeholder="Buscar nome, descrição, CNPJ, valor..." value="${escapeHtml(search)}" /></div>
+        <div class="bk-chips">
+          ${(["TODOS", "PENDENTE", "CONCILIADO", "TRANSFERENCIA", "IGNORADO"] as const)
+            .map(
+              (key) =>
+                `<button type="button" class="bk-chip bk-chip-${key.toLowerCase()}${filter === key ? " active" : ""}" data-filter="${key}">${key === "TODOS" ? "Todos" : STATUS_PLURAL[key]} <b>${counts[key]}</b></button>`,
+            )
+            .join("")}
+        </div>
       </div>
-
-      <div class="toolbar">
-        <input id="tx-search" class="control grow" type="search" placeholder="Buscar descrição, nome, CNPJ, valor ou título..." value="${escapeHtml(search)}" />
-      </div>
-      <div class="tabs">
-        ${(["TODOS", "PENDENTE", "CONCILIADO", "TRANSFERENCIA", "IGNORADO"] as const)
-          .map(
-            (key) =>
-              `<button type="button" class="tab${filter === key ? " active" : ""}" data-filter="${key}">${key === "TODOS" ? "Todos" : STATUS_LABEL[key]} <span class="tab-count">${counts[key]}</span></button>`,
-          )
-          .join("")}
-      </div>
-
-      <h2 class="bank-section-title">No banco <span>${transactions.length} lançamentos</span></h2>
-      <div class="card table-card bank-table-card">
+      <div class="bk-list card">
         ${
           visible.length === 0
             ? `<p class="bank-empty">${transactions.length === 0 ? "Nenhum lançamento neste mês — importe o extrato." : "Nenhum lançamento com esse filtro."}</p>`
-            : `<table class="data-table bank-table">
-          <colgroup><col style="width:92px" /><col /><col style="width:140px" /><col style="width:140px" /><col style="width:130px" /><col style="width:150px" /></colgroup>
-          <thead><tr><th>Data</th><th>Lançamento</th><th class="num">Valor</th><th class="num">Saldo</th><th>Situação</th><th></th></tr></thead>
-          <tbody>
-            ${visible
-              .map((t) => {
-                const pair = t.transfer_pair_id ? pairs.get(t.transfer_pair_id) : undefined;
-                const linked = titlesByTx.get(t.id) ?? [];
-                const details: string[] = [];
-                if (t.status === "TRANSFERENCIA" && pair) details.push(`${t.amount < 0 ? "→ para" : "← de"} ${escapeHtml(accountName(pair.account_id))}`);
-                if (linked.length) details.push(titlesSummary(linked));
-                if (t.status === "IGNORADO" && t.note) details.push(`Motivo: ${escapeHtml(t.note)}`);
-                if (!details.length) {
-                  const who = [t.counterparty_name, t.counterparty_doc].filter(Boolean).map(escapeHtml).join(" · ");
-                  if (who) details.push(who);
-                }
-                const actions =
-                  t.status === "PENDENTE"
-                    ? `<button type="button" class="link-button" data-match="${t.id}">Conciliar</button> <button type="button" class="link-button bank-muted-link" data-ignore="${t.id}">Ignorar</button>`
-                    : linked.length
-                      ? `<button type="button" class="link-button" data-unmatch="${t.id}">Desfazer</button>`
-                      : t.status === "IGNORADO" || t.status === "TRANSFERENCIA"
-                        ? `${t.status === "TRANSFERENCIA" ? `<button type="button" class="link-button" data-match="${t.id}">Títulos</button> ` : ""}<button type="button" class="link-button bank-muted-link" data-undo="${t.id}">Desfazer</button>`
-                        : "";
-                return `
-              <tr>
-                <td>${brDate(t.posted_on)}</td>
-                <td class="wrap-cell"><div class="bank-desc">${escapeHtml(t.description)}</div>${details.map((d) => `<div class="bank-desc-sub">${d}</div>`).join("")}</td>
-                <td class="num ${amountClass(t.amount)}">${formatBRL(t.amount)}</td>
-                <td class="num bank-running">${formatBRL(balances.get(t.id) ?? null)}</td>
-                <td><span class="badge ${STATUS_BADGE[t.status]}">${STATUS_LABEL[t.status]}</span></td>
-                <td>${actions}</td>
-              </tr>`;
-              })
-              .join("")}
-          </tbody>
-        </table>`
+            : [...byDay.entries()]
+                .map(
+                  ([day, rows]) => `
+          <div class="bk-day"><span>${dayLabel(day)}</span><span class="${amountClass(rows.reduce((s, r) => s + r.amount, 0))}">${formatBRL(Math.round(rows.reduce((s, r) => s + r.amount, 0) * 100) / 100)}</span></div>
+          ${rows.map(txRow).join("")}`,
+                )
+                .join("")
         }
-      </div>
-
-      <h2 class="bank-section-title">No sistema, sem lançamento no banco <span>${openTitles.length} ${openTitles.length === 1 ? "título" : "títulos"} · ${formatBRL(openTitles.reduce((s, t) => s + t.paid_amount, 0))}</span></h2>
-      <div class="card table-card bank-table-card">
+      </div>`
+          : `
+      <p class="bk-hint">Títulos lançados no sistema que não apareceram no extrato desta conta. Confira se foram pagos por outra conta, em outra data ou se faltam no banco.</p>
+      <div class="bk-list card">
         ${
           !account.erp_name
-            ? `<p class="bank-empty">Defina o nome desta conta no sistema (link "alterar" acima) para os títulos importados caírem aqui.</p>`
+            ? `<p class="bank-empty">Defina o nome desta conta no sistema (link "alterar" no topo) para os títulos importados caírem aqui.</p>`
             : openTitles.length === 0
-              ? `<p class="bank-empty">${monthTitles.length ? "Todos os títulos do mês foram encontrados no banco. ✓" : "Nenhum título do sistema neste mês — importe o relatório de contas pagas."}</p>`
-              : `<table class="data-table bank-table">
-          <colgroup><col style="width:92px" /><col /><col style="width:140px" /><col style="width:130px" /><col style="width:110px" /></colgroup>
-          <thead><tr><th>Pago em</th><th>Título</th><th class="num">Valor</th><th>Documento</th><th></th></tr></thead>
-          <tbody>${openTitles
-            .map(
-              (t) => `<tr>
-              <td>${brDate(t.paid_on)}</td>
-              <td class="wrap-cell"><div class="bank-desc">${escapeHtml(t.description || t.party)}</div><div class="bank-desc-sub">${escapeHtml(t.party)} · ${escapeHtml(t.payment_method)} · título ${escapeHtml(t.numero)}/${escapeHtml(t.seq)}</div></td>
-              <td class="num ${t.kind === "PAGO" ? "bank-amount-neg" : "bank-amount-pos"}">${formatBRL(t.kind === "PAGO" ? -t.paid_amount : t.paid_amount)}</td>
-              <td>${escapeHtml(t.document)}</td>
-              <td><button type="button" class="link-button bank-muted-link" data-ignore-title="${t.id}">Ignorar</button></td>
-            </tr>`,
-            )
-            .join("")}</tbody>
-        </table>`
+              ? `<p class="bank-empty">${monthTitles.length ? "Todos os títulos do mês foram encontrados no banco ✓" : "Nenhum título do sistema neste mês — importe o relatório de contas pagas."}</p>`
+              : [...titlesByDay.entries()]
+                  .map(([day, rows]) => `<div class="bk-day"><span>${dayLabel(day)}</span><span>${formatBRL(rows.reduce((s, r) => s + r.paid_amount, 0))}</span></div>${rows.map(titleRow).join("")}`)
+                  .join("")
         }
         ${
           ignoredTitles.length
@@ -616,7 +680,8 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
               .join("")}</details>`
             : ""
         }
-      </div>
+      </div>`
+      }
 
       <details class="card bank-imports">
         <summary>Histórico de importações do extrato (${imports.length})</summary>
@@ -642,6 +707,21 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
       </details>
     `;
 
+    shell.querySelectorAll<HTMLButtonElement>("[data-view]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        view = btn.dataset.view as typeof view;
+        void renderPage();
+      }),
+    );
+    shell.querySelectorAll<HTMLButtonElement>("[data-expand]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        const panel = shell.querySelector<HTMLDivElement>(`#linked-${btn.dataset.expand}`);
+        if (!panel) return;
+        panel.hidden = !panel.hidden;
+        btn.classList.toggle("open", !panel.hidden);
+      }),
+    );
+
     shell.querySelector("#back-btn")!.addEventListener("click", onBack);
     shell.querySelector("#prev-month-btn")!.addEventListener("click", () => {
       selectedMonth = new Date(selectedMonth.getFullYear(), selectedMonth.getMonth() - 1, 1);
@@ -657,12 +737,12 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
         void renderPage();
       }),
     );
-    const searchInput = shell.querySelector<HTMLInputElement>("#tx-search")!;
+    const searchInput = shell.querySelector<HTMLInputElement>("#tx-search");
     let searchTimer: ReturnType<typeof setTimeout> | null = null;
-    searchInput.addEventListener("input", () => {
+    searchInput?.addEventListener("input", () => {
       if (searchTimer) clearTimeout(searchTimer);
       searchTimer = setTimeout(async () => {
-        search = searchInput.value;
+        search = searchInput!.value;
         await renderPage();
         const again = shell.querySelector<HTMLInputElement>("#tx-search");
         again?.focus();
