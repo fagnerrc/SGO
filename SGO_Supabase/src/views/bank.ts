@@ -26,10 +26,13 @@ import {
   setTitleStatus,
   unreconcileTransaction,
   importErpTitles,
+  listBankAccess,
+  setBankAccess,
   setBankModulePassword,
   setTransactionStatus,
   unlockBankModule,
   type BankAccount,
+  type BankAccessRow,
   type BankAccountOverview,
   type BankModuleStatus,
   type BankStatementImport,
@@ -163,7 +166,7 @@ async function bankGate(shell: HTMLDivElement, onUnlocked: () => void): Promise<
     <div class="bank-lock card">
       <span class="bank-lock-icon">${ICON_LOCK}</span>
       <h1>Conciliação bancária</h1>
-      <p>${setup ? "Primeiro acesso: crie a senha do módulo. Ela vai ser pedida para todos (diretoria, auditoria e administrador), uma vez a cada login." : "Área protegida. Informe a senha da Conciliação para continuar."}</p>
+      <p>${setup ? "Primeiro acesso: crie a senha do módulo. Ela vai ser pedida para todos que acessam a Conciliação, uma vez a cada login." : "Área protegida. Informe a senha da Conciliação para continuar."}</p>
       <form id="bank-lock-form" class="task-form">
         <label for="bank-pass">${setup ? "Nova senha (mínimo 6 caracteres)" : "Senha da Conciliação"}</label>
         <input id="bank-pass" type="password" autocomplete="${setup ? "new-password" : "current-password"}" required ${setup ? 'minlength="6"' : ""} />
@@ -221,6 +224,63 @@ async function openChangePasswordModal(): Promise<void> {
   } catch (err) {
     toastError(friendlyError(err));
   }
+}
+
+// Admin-only: who besides diretoria/auditoria/admin can open the module.
+async function openAccessModal(): Promise<void> {
+  let rows: BankAccessRow[];
+  try {
+    rows = await listBankAccess();
+  } catch (err) {
+    toastError(friendlyError(err));
+    return;
+  }
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay open";
+  overlay.innerHTML = `
+    <div class="modal bank-import-modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <div>
+          <h3>Quem pode acessar a Conciliação</h3>
+          <p>Diretoria, auditoria e administrador já têm acesso pelo cargo. Marque aqui outras pessoas que também podem entrar. Todos continuam precisando da senha do módulo.</p>
+        </div>
+        <button type="button" class="modal-close" aria-label="Fechar">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="bank-access-list">
+          ${rows
+            .map(
+              (r) => `
+            <label class="bank-access-row${r.by_role ? " is-role" : ""}">
+              <span><strong>${escapeHtml(r.full_name)}</strong><small>${escapeHtml(r.area || r.role)}</small></span>
+              ${
+                r.by_role
+                  ? `<em>pelo cargo (${escapeHtml(r.role)})</em>`
+                  : `<input type="checkbox" data-profile="${r.profile_id}" ${r.granted ? "checked" : ""} />`
+              }
+            </label>`,
+            )
+            .join("")}
+        </div>
+        <div class="modal-footer"><button type="button" class="btn-primary" id="access-close">Fechar</button></div>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const close = () => overlay.remove();
+  overlay.querySelector(".modal-close")!.addEventListener("click", close);
+  overlay.querySelector("#access-close")!.addEventListener("click", close);
+  overlay.querySelectorAll<HTMLInputElement>("input[data-profile]").forEach((box) =>
+    box.addEventListener("change", async () => {
+      const name = rows.find((r) => r.profile_id === box.dataset.profile)?.full_name ?? "";
+      try {
+        await setBankAccess(box.dataset.profile!, box.checked);
+        toastSuccess(box.checked ? `${name} agora pode acessar a Conciliação.` : `${name} não tem mais acesso à Conciliação.`);
+      } catch (err) {
+        box.checked = !box.checked;
+        toastError(friendlyError(err));
+      }
+    }),
+  );
 }
 
 async function lockAndLeave(): Promise<void> {
@@ -282,7 +342,7 @@ export async function renderBankOverview(root: HTMLElement, onOpenAccount: (acco
         </div>
         <div class="app-header-actions">
           <button type="button" id="lock-btn" class="btn-outline" title="Fechar o módulo neste computador">${ICON_LOCK} Bloquear</button>
-          ${moduleStatus?.can_configure ? `<button type="button" id="password-btn" class="btn-outline">Alterar senha</button>` : ""}
+          ${moduleStatus?.can_configure ? `<button type="button" id="access-btn" class="btn-outline">Acessos</button><button type="button" id="password-btn" class="btn-outline">Alterar senha</button>` : ""}
           <button type="button" id="new-account-btn" class="btn-outline">+ Conta</button>
           <button type="button" id="automatch-btn" class="btn-outline">Conciliar automaticamente</button>
           <button type="button" id="import-erp-btn" class="btn-primary">${ICON_UPLOAD} Importar contas pagas</button>
@@ -404,6 +464,7 @@ export async function renderBankOverview(root: HTMLElement, onOpenAccount: (acco
       }
     });
     shell.querySelector("#password-btn")?.addEventListener("click", () => void openChangePasswordModal());
+    shell.querySelector("#access-btn")?.addEventListener("click", () => void openAccessModal());
   }
 
   await renderPage();

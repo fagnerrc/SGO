@@ -1,4 +1,5 @@
 import { FunctionsHttpError } from "@supabase/supabase-js";
+import { clearCachedBankAccess } from "./bank";
 import { resetBrandingCache } from "./branding";
 import { clearCachedTeamPresence } from "./presence";
 import { clearCachedProfile } from "./profiles";
@@ -17,6 +18,7 @@ function clearUserScopedCaches(): void {
   clearCachedTeamPresence();
   clearCachedMyTeams();
   resetBrandingCache();
+  clearCachedBankAccess();
 }
 
 export interface LoginError {

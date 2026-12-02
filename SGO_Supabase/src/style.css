@@ -3374,3 +3374,12 @@ body:has(#timer-dock-mount .timer-dock) .app-shell { padding-bottom:7rem }
 .bk-legend-grid p { margin: 0; color: var(--muted); font-size: 0.78rem; line-height: 1.4; }
 .bk-legend-grid b { display: block; color: var(--heading); font-size: 0.84rem; }
 .bk-icon { flex: 0 0 auto; }
+
+.bank-access-list { display: flex; flex-direction: column; gap: 0.35rem; max-height: 55vh; overflow: auto; }
+.bank-access-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.6rem 0.8rem; border: 1px solid var(--border); border-radius: 12px; background: #fff; cursor: pointer; }
+.bank-access-row span { display: flex; flex-direction: column; }
+.bank-access-row strong { color: var(--heading); font-size: 0.86rem; }
+.bank-access-row small { color: var(--muted); font-size: 0.74rem; }
+.bank-access-row em { color: var(--muted); font-size: 0.74rem; font-style: normal; }
+.bank-access-row input { width: 18px; height: 18px; accent-color: var(--primary); }
+.bank-access-row.is-role { background: var(--surface-strong); cursor: default; }

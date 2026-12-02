@@ -1,6 +1,7 @@
 import { applyBranding, getBranding, type Branding } from "../lib/branding";
 import { logout } from "../lib/auth";
 import { listMyNotifications, markNotificationRead, type AppNotification } from "../lib/notifications";
+import { canUseBankModule } from "../lib/bank";
 import { getCachedProfile } from "../lib/profiles";
 import { computePresenceStatus, getCachedTeamPresence, initPresenceHeartbeat, type TeamPresenceRow } from "../lib/presence";
 import { clearSession } from "../lib/session";
@@ -177,6 +178,10 @@ export async function renderNav(root: HTMLElement, active: PageKey): Promise<voi
   ];
   if (canSeeReports) links.push({ key: "reports", label: "Relatórios", href: "#/reports" });
   if (canSeeTeams) links.push({ key: "teams", label: "Equipes", href: "#/teams" });
+  // Conciliação: privileged roles, plus anyone the admin granted it to
+  // (0051) — asked of the server only for non-privileged people.
+  const canSeeBank = isPrivileged || (profile ? await canUseBankModule() : false);
+  if (canSeeBank && !isPrivileged) links.push({ key: "bank", label: "Conciliação", href: "#/conciliacao" });
   if (isPrivileged) {
     links.push({ key: "bank", label: "Conciliação", href: "#/conciliacao" });
     links.push({ key: "audit", label: "Auditoria", href: "#/audit" });

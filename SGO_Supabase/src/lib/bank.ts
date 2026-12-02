@@ -431,3 +431,32 @@ export async function runAutoMatch(start: string, end: string): Promise<{ reconc
   }
   return { reconciled, skipped };
 }
+
+// ------------------------------------------------ per-person access (0051)
+
+// Cached per tab like the other nav-gating lookups — nav.ts asks on every
+// render just to decide whether "Conciliação" shows up.
+let cachedCanUse: Promise<boolean> | null = null;
+
+export function canUseBankModule(): Promise<boolean> {
+  if (!cachedCanUse) cachedCanUse = callAction<boolean>("can_use_bank_module", {}).catch(() => false);
+  return cachedCanUse;
+}
+
+export function clearCachedBankAccess(): void {
+  cachedCanUse = null;
+}
+
+export interface BankAccessRow {
+  profile_id: string;
+  full_name: string;
+  role: string;
+  area: string;
+  by_role: boolean;
+  granted: boolean;
+}
+
+export const listBankAccess = () => callAction<BankAccessRow[]>("list_bank_module_access", {});
+
+export const setBankAccess = (profileId: string, granted: boolean) =>
+  callAction<void>("set_bank_module_access", { p_profile_id: profileId, p_granted: granted });
