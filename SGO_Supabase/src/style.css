@@ -3344,3 +3344,33 @@ body:has(#timer-dock-mount .timer-dock) .app-shell { padding-bottom:7rem }
   .bk-row .bk-btn-ghost { opacity: 1 !important; }
   .bk-linked { grid-column: 1 / -1; }
 }
+
+/* ---- Conciliação: leitura em linguagem simples ---- */
+.bk-tone-ok .bk-icon { background: #e3f6ec; color: #23915f; }
+.bk-tone-info .bk-icon { background: #e7efff; color: #3f6fd8; }
+.bk-tone-warn .bk-icon { background: #fff3dc; color: #c27a12; }
+.bk-tone-bad .bk-icon { background: #fde8e8; color: #c43d3d; }
+.bk-tone-muted .bk-icon { background: #eef1f6; color: #8a94aa; }
+.bk-tone-muted .bk-name, .bk-tone-muted .bk-amount strong { opacity: 0.55; }
+.bk-row.bk-tone-warn { box-shadow: inset 3px 0 0 #f0a830; }
+.bk-row.bk-tone-bad { box-shadow: inset 3px 0 0 #e06464; }
+
+.bk-verdict { margin-top: 0.4rem; color: var(--text); font-size: 0.79rem; line-height: 1.4; white-space: normal; }
+.bk-verdict b { display: inline-block; margin-right: 0.3rem; padding: 1px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 800; }
+.bk-tone-ok .bk-verdict b { background: #e3f6ec; color: #1f7f53; }
+.bk-tone-info .bk-verdict b { background: #e7efff; color: #3a62c4; }
+.bk-tone-warn .bk-verdict b { background: #fff3dc; color: #a2640c; }
+.bk-tone-bad .bk-verdict b { background: #fde8e8; color: #b03535; }
+.bk-tone-muted .bk-verdict b { background: #eef1f6; color: #6b7690; }
+.bk-tone-ok .bk-verdict span, .bk-tone-info .bk-verdict span, .bk-tone-muted .bk-verdict span { color: var(--muted); }
+.bk-see { padding: 0; border: none; background: none; color: var(--primary); font-size: 0.78rem; font-weight: 700; cursor: pointer; }
+.bk-muted { color: var(--muted); font-size: 0.82rem; }
+
+.bk-legend { margin-bottom: 1rem; padding: 0; overflow: hidden; }
+.bk-legend summary { padding: 0.8rem 1.2rem; color: var(--heading); font-size: 0.86rem; font-weight: 700; cursor: pointer; }
+.bk-legend-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0.8rem; padding: 0 1.2rem 1.1rem; }
+.bk-legend-grid > div { display: flex; gap: 0.7rem; align-items: flex-start; }
+.bk-legend-grid .bk-icon { flex: 0 0 auto; }
+.bk-legend-grid p { margin: 0; color: var(--muted); font-size: 0.78rem; line-height: 1.4; }
+.bk-legend-grid b { display: block; color: var(--heading); font-size: 0.84rem; }
+.bk-icon { flex: 0 0 auto; }

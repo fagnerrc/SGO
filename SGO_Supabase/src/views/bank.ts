@@ -38,6 +38,7 @@ import {
   type ErpTitleRow,
   type FinEntity,
 } from "../lib/bank";
+import { explainUnmatched, type MatchHint } from "../lib/bankMatching";
 import { accountMatches, parseStatementFile, type ParsedStatement } from "../lib/bankParsers";
 import type { ParsedErpReport } from "../lib/erpParsers";
 import { openFormModal } from "./modal";
@@ -58,8 +59,8 @@ const STATUS_BADGE: Record<BankTransaction["status"], string> = {
 };
 
 const STATUS_PLURAL: Record<BankTransaction["status"], string> = {
-  PENDENTE: "Pendentes",
-  CONCILIADO: "Conciliados",
+  PENDENTE: "Precisam de atenção",
+  CONCILIADO: "Bateram",
   TRANSFERENCIA: "Transferências",
   IGNORADO: "Ignorados",
 };
@@ -71,6 +72,8 @@ const STATUS_ICON: Record<BankTransaction["status"], string> = {
   TRANSFERENCIA: svg('<path d="M7 4 3 8l4 4"/><path d="M3 8h14"/><path d="m17 20 4-4-4-4"/><path d="M21 16H7"/>'),
   IGNORADO: svg('<circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/>'),
 };
+const ICON_WARN = svg('<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4"/><path d="M12 17h.01"/>');
+const ICON_X = svg('<circle cx="12" cy="12" r="9"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>');
 const ICON_DOC = svg('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8"/><path d="M8 17h5"/>');
 const ICON_SEARCH = svg('<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>');
 
@@ -413,7 +416,7 @@ function accountCard(r: BankAccountOverview): string {
     <button type="button" class="bank-card${empty ? " bank-card-empty" : ""}" data-account-id="${r.account_id}">
       <div class="bank-card-top">
         <span class="bank-chip bank-chip-${escapeHtml(r.bank_name.toLowerCase().replace(/\s+/g, "-"))}">${escapeHtml(shortBank(r.bank_name))}</span>
-        ${empty ? `<span class="badge badge-red">Sem extrato</span>` : r.pending_count > 0 ? `<span class="badge badge-orange">${r.pending_count} pendentes</span>` : `<span class="badge badge-green">Tudo tratado</span>`}
+        ${empty ? `<span class="badge badge-red">Sem extrato</span>` : r.pending_count > 0 ? `<span class="badge badge-orange">${r.pending_count} para conferir</span>` : `<span class="badge badge-green">Tudo bateu ✓</span>`}
       </div>
       <h3 class="bank-card-name">${escapeHtml(r.nickname)}</h3>
       <p class="bank-card-account">Ag ${escapeHtml(r.agency)} · CC ${escapeHtml(r.account_number)}</p>
@@ -520,6 +523,44 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
     const byDay = new Map<string, BankTransaction[]>();
     for (const t of visible) byDay.set(t.posted_on, [...(byDay.get(t.posted_on) ?? []), t]);
 
+    // Plain-language reading of every line: what happened, and — for
+    // what didn't match — the most likely reason (bankMatching hints).
+    const { lineHints, titleHints } = explainUnmatched(
+      transactions.filter((t) => t.status === "PENDENTE"),
+      openTitles.map((t) => ({ ...t, account_id: t.account_id })),
+    );
+    const short = (iso?: string) => (iso ? brDate(iso).slice(0, 5) : "");
+
+    type Verdict = { tone: "ok" | "info" | "warn" | "bad" | "muted"; icon: string; title: string; text: string };
+    const pendingVerdict = (t: BankTransaction, hint: MatchHint | undefined): Verdict => {
+      const abs = Math.abs(t.amount);
+      if (hint?.kind === "VALOR") {
+        const other = hint.otherCount && hint.otherCount > 1 ? `${hint.otherCount} títulos desta pessoa que somam ${formatBRL(hint.otherAmount!)}` : `um título desta pessoa de ${formatBRL(hint.otherAmount!)}`;
+        return {
+          tone: "warn",
+          icon: ICON_WARN,
+          title: "Valor diferente",
+          text: `No sistema há ${other} (dia ${short(hint.otherDate)}), mas no banco ${t.amount < 0 ? "saiu" : "entrou"} ${formatBRL(abs)}. Diferença de ${formatBRL(Math.abs(hint.difference ?? 0))}.`,
+        };
+      }
+      if (hint?.kind === "DATA") {
+        return {
+          tone: "warn",
+          icon: ICON_WARN,
+          title: "Data diferente",
+          text: `O valor bate com um título do sistema, mas lá a data é ${short(hint.otherDate)}. Se for o mesmo, clique em "Escolher título".`,
+        };
+      }
+      return {
+        tone: "bad",
+        icon: ICON_X,
+        title: "Não está no sistema",
+        text: t.amount < 0
+          ? "Saiu dinheiro do banco, mas não existe título no sistema com esse valor. Lance no sistema ou marque como ignorado."
+          : "Entrou dinheiro no banco, mas não existe título no sistema com esse valor.",
+      };
+    };
+
     const txRow = (t: BankTransaction) => {
       const pair = t.transfer_pair_id ? pairs.get(t.transfer_pair_id) : undefined;
       const linked = titlesByTx.get(t.id) ?? [];
@@ -527,27 +568,50 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
       const meta: string[] = [];
       if (t.counterparty_name) meta.push(escapeHtml(t.description));
       if (t.counterparty_doc) meta.push(escapeHtml(t.counterparty_doc));
-      const tags: string[] = [];
-      if (t.status === "TRANSFERENCIA" && pair) tags.push(`<span class="bk-tag bk-tag-blue">${t.amount < 0 ? "Para" : "De"} ${escapeHtml(accountName(pair.account_id))}</span>`);
-      if (linked.length) tags.push(`<button type="button" class="bk-tag bk-tag-green" data-expand="${t.id}">✓ ${linked.length === 1 ? "1 título" : `${linked.length} títulos`} do sistema ▾</button>`);
-      if (t.status === "IGNORADO" && t.note) tags.push(`<span class="bk-tag bk-tag-gray">Ignorado: ${escapeHtml(t.note)}</span>`);
+      const linkedSum = linked.reduce((sum, x) => sum + x.paid_amount, 0);
+      const linkedToggle = linked.length ? ` <button type="button" class="bk-see" data-expand="${t.id}">ver ${linked.length === 1 ? "título" : "títulos"} ▾</button>` : "";
+
+      let v: Verdict;
+      if (t.status === "CONCILIADO") {
+        v = {
+          tone: "ok",
+          icon: STATUS_ICON.CONCILIADO,
+          title: "Bateu",
+          text: linked.length === 1
+            ? `Encontrado no sistema com o mesmo valor: ${escapeHtml(linked[0].description || linked[0].party)}.${linkedToggle}`
+            : `Bateu com ${linked.length} títulos do sistema que somam ${formatBRL(linkedSum)}.${linkedToggle}`,
+        };
+      } else if (t.status === "TRANSFERENCIA") {
+        v = {
+          tone: "info",
+          icon: STATUS_ICON.TRANSFERENCIA,
+          title: "Transferência entre contas",
+          text: `${pair ? `Dinheiro ${t.amount < 0 ? "enviado para" : "recebido de"} ${escapeHtml(accountName(pair.account_id))}. ` : ""}Não é despesa nem receita — só mudou de conta.${linked.length ? ` Também ligado a ${linked.length === 1 ? "1 título" : `${linked.length} títulos`} do sistema.${linkedToggle}` : ""}`,
+        };
+      } else if (t.status === "IGNORADO") {
+        v = { tone: "muted", icon: STATUS_ICON.IGNORADO, title: "Ignorado", text: `Marcado para não conciliar${t.note ? `: ${escapeHtml(t.note)}` : ""}.` };
+      } else {
+        const p = pendingVerdict(t, lineHints.get(t.id));
+        v = { ...p, text: escapeHtml(p.text).replace(/&quot;/g, '"') };
+      }
+
       const actions =
         t.status === "PENDENTE"
-          ? `<button type="button" class="bk-btn bk-btn-primary" data-match="${t.id}">Conciliar</button><button type="button" class="bk-btn bk-btn-ghost" data-ignore="${t.id}">Ignorar</button>`
+          ? `<button type="button" class="bk-btn bk-btn-primary" data-match="${t.id}">Escolher título</button><button type="button" class="bk-btn bk-btn-ghost" data-ignore="${t.id}">Ignorar</button>`
           : linked.length
             ? `<button type="button" class="bk-btn bk-btn-ghost" data-unmatch="${t.id}">Desfazer</button>`
             : t.status === "TRANSFERENCIA"
-              ? `<button type="button" class="bk-btn bk-btn-ghost" data-match="${t.id}">Ligar título</button><button type="button" class="bk-btn bk-btn-ghost" data-undo="${t.id}">Desfazer</button>`
+              ? `<button type="button" class="bk-btn bk-btn-ghost" data-match="${t.id}">Ligar título</button><button type="button" class="bk-btn bk-btn-ghost" data-undo="${t.id}">Não é transferência</button>`
               : t.status === "IGNORADO"
                 ? `<button type="button" class="bk-btn bk-btn-ghost" data-undo="${t.id}">Desfazer</button>`
                 : "";
       return `
-        <div class="bk-row bk-${t.status.toLowerCase()}">
-          <span class="bk-icon" title="${STATUS_LABEL[t.status]}">${STATUS_ICON[t.status]}</span>
+        <div class="bk-row bk-tone-${v.tone}${t.status === "PENDENTE" ? " bk-pendente" : ""}">
+          <span class="bk-icon" title="${escapeHtml(v.title)}">${v.icon}</span>
           <div class="bk-main">
             <div class="bk-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
             <div class="bk-meta">${meta.join(" · ")}</div>
-            ${tags.length ? `<div class="bk-tags">${tags.join("")}</div>` : ""}
+            <div class="bk-verdict"><b>${escapeHtml(v.title)}</b> <span>${v.text}</span></div>
           </div>
           <div class="bk-amount">
             <strong class="${amountClass(t.amount)}">${formatBRL(t.amount)}</strong>
@@ -559,7 +623,7 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
               ? `<div class="bk-linked" id="linked-${t.id}" hidden>
                   ${linked
                     .map(
-                      (x) => `<div class="bk-linked-row"><span>${escapeHtml(x.description || x.party)}<small>${escapeHtml(x.party)} · doc ${escapeHtml(x.document)} · ${escapeHtml(x.payment_method)}</small></span><strong>${formatBRL(x.paid_amount)}</strong></div>`,
+                      (x) => `<div class="bk-linked-row"><span>${escapeHtml(x.description || x.party)}<small>${escapeHtml(x.party)} · doc ${escapeHtml(x.document)} · ${escapeHtml(x.payment_method)} · ${brDate(x.paid_on)}</small></span><strong>${formatBRL(x.paid_amount)}</strong></div>`,
                     )
                     .join("")}
                 </div>`
@@ -568,16 +632,41 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
         </div>`;
     };
 
-    const titleRow = (t: ErpTitleRow) => `
-      <div class="bk-row bk-title">
-        <span class="bk-icon" title="Sem lançamento no banco">${ICON_DOC}</span>
+    const titleRow = (t: ErpTitleRow) => {
+      const hint = titleHints.get(t.id);
+      let v: Verdict;
+      if (hint?.kind === "VALOR") {
+        const sum = Math.round(((hint.otherAmount ?? 0) + (hint.difference ?? 0)) * 100) / 100;
+        v = {
+          tone: "warn",
+          icon: ICON_WARN,
+          title: "Valor diferente",
+          text: hint.otherCount && hint.otherCount > 1
+            ? `Os ${hint.otherCount} títulos desta pessoa somam ${formatBRL(sum)}, mas o banco ${t.kind === "PAGO" ? "pagou" : "recebeu"} ${formatBRL(hint.otherAmount!)} no dia ${short(hint.otherDate)}. Diferença de ${formatBRL(Math.abs(hint.difference ?? 0))}.`
+            : `No banco há um ${t.kind === "PAGO" ? "pagamento" : "recebimento"} desta pessoa de ${formatBRL(hint.otherAmount!)} no dia ${short(hint.otherDate)}. Diferença de ${formatBRL(Math.abs(hint.difference ?? 0))}.`,
+        };
+      } else if (hint?.kind === "DATA") {
+        v = { tone: "warn", icon: ICON_WARN, title: "Data diferente", text: `O banco tem um lançamento de mesmo valor no dia ${short(hint.otherDate)}. Se for este, concilie por lá ("Escolher título").` };
+      } else {
+        v = {
+          tone: "bad",
+          icon: ICON_X,
+          title: t.kind === "PAGO" ? "Não saiu do banco" : "Não entrou no banco",
+          text: "Nenhum lançamento com esse valor nesta conta. Pode ter sido pago por outra conta, ainda não ter sido pago, ou estar errado no sistema.",
+        };
+      }
+      return `
+      <div class="bk-row bk-tone-${v.tone}">
+        <span class="bk-icon" title="${escapeHtml(v.title)}">${v.icon}</span>
         <div class="bk-main">
           <div class="bk-name" title="${escapeHtml(t.description || t.party)}">${escapeHtml(t.description || t.party)}</div>
           <div class="bk-meta">${escapeHtml(t.party)} · ${escapeHtml(t.payment_method)} · doc ${escapeHtml(t.document)} · título ${escapeHtml(t.numero)}/${escapeHtml(t.seq)}</div>
+          <div class="bk-verdict"><b>${escapeHtml(v.title)}</b> <span>${escapeHtml(v.text).replace(/&quot;/g, '"')}</span></div>
         </div>
-        <div class="bk-amount"><strong class="${t.kind === "PAGO" ? "bank-amount-neg" : "bank-amount-pos"}">${formatBRL(t.kind === "PAGO" ? -t.paid_amount : t.paid_amount)}</strong><small>${t.kind === "PAGO" ? "pago" : "recebido"} em ${brDate(t.paid_on).slice(0, 5)}</small></div>
+        <div class="bk-amount"><strong class="${t.kind === "PAGO" ? "bank-amount-neg" : "bank-amount-pos"}">${formatBRL(t.kind === "PAGO" ? -t.paid_amount : t.paid_amount)}</strong><small>no sistema em ${short(t.paid_on)}</small></div>
         <div class="bk-actions"><button type="button" class="bk-btn bk-btn-ghost" data-ignore-title="${t.id}">Ignorar</button></div>
       </div>`;
+    };
 
     const titlesByDay = new Map<string, ErpTitleRow[]>();
     for (const t of openTitles) titlesByDay.set(t.paid_on, [...(titlesByDay.get(t.paid_on) ?? []), t]);
@@ -611,7 +700,7 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
           </div>
         </div>
         <div class="bk-progress-wrap">
-          <div class="bk-progress-label"><strong>${percent}% conciliado</strong> <span>${counts.TODOS - counts.PENDENTE} de ${counts.TODOS} lançamentos resolvidos</span></div>
+          <div class="bk-progress-label"><strong>${counts.TODOS - counts.PENDENTE} de ${counts.TODOS} lançamentos resolvidos (${percent}%)</strong> <span>${counts.PENDENTE ? `${counts.PENDENTE} ${counts.PENDENTE === 1 ? "precisa" : "precisam"} de atenção` : "nada pendente ✓"}</span></div>
           <div class="bk-progress">
             <i class="bk-seg-conciliado" style="width:${counts.TODOS ? (counts.CONCILIADO / counts.TODOS) * 100 : 0}%"></i>
             <i class="bk-seg-transferencia" style="width:${counts.TODOS ? (counts.TRANSFERENCIA / counts.TODOS) * 100 : 0}%"></i>
@@ -620,12 +709,22 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
         </div>
       </section>
 
+      <details class="bk-legend card">
+        <summary>Como ler esta tela</summary>
+        <div class="bk-legend-grid">
+          <div class="bk-tone-ok"><span class="bk-icon">${STATUS_ICON.CONCILIADO}</span><p><b>Bateu</b>O lançamento do banco foi encontrado no sistema com o mesmo valor. Não precisa fazer nada.</p></div>
+          <div class="bk-tone-info"><span class="bk-icon">${STATUS_ICON.TRANSFERENCIA}</span><p><b>Transferência entre contas</b>Dinheiro que só passou de uma conta da empresa para outra. Não é despesa nem receita.</p></div>
+          <div class="bk-tone-warn"><span class="bk-icon">${ICON_WARN}</span><p><b>Valor ou data diferente</b>Achamos algo parecido no sistema, mas o valor ou a data não bate. Confira qual dos dois está certo.</p></div>
+          <div class="bk-tone-bad"><span class="bk-icon">${ICON_X}</span><p><b>Não encontrado</b>Está no banco e não no sistema (ou o contrário). Precisa ser lançado, corrigido ou ignorado.</p></div>
+        </div>
+      </details>
+
       <div class="bk-views">
         <button type="button" class="bk-view${view === "BANCO" ? " active" : ""}" data-view="BANCO">
-          ${ICON_BANK}<span><strong>Extrato do banco</strong><small>${counts.TODOS} lançamentos · ${counts.PENDENTE} pendentes</small></span>
+          ${ICON_BANK}<span><strong>Extrato do banco</strong><small>${counts.TODOS} lançamentos · ${counts.PENDENTE} precisam de atenção</small></span>
         </button>
         <button type="button" class="bk-view${view === "SISTEMA" ? " active" : ""}" data-view="SISTEMA">
-          ${ICON_DOC}<span><strong>No sistema, sem banco</strong><small>${openTitles.length} ${openTitles.length === 1 ? "título" : "títulos"} · ${formatBRL(openTotal)}</small></span>
+          ${ICON_DOC}<span><strong>No sistema, mas não no banco</strong><small>${openTitles.length} ${openTitles.length === 1 ? "título" : "títulos"} · ${formatBRL(openTotal)}</small></span>
           ${openTitles.length ? `<em>${openTitles.length}</em>` : ""}
         </button>
       </div>
@@ -658,7 +757,7 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
         }
       </div>`
           : `
-      <p class="bk-hint">Títulos lançados no sistema que não apareceram no extrato desta conta. Confira se foram pagos por outra conta, em outra data ou se faltam no banco.</p>
+      <p class="bk-hint">Estes títulos estão lançados no sistema como pagos por esta conta, mas não aparecem no extrato do banco. Para cada um, mostramos o motivo mais provável.</p>
       <div class="bk-list card">
         ${
           !account.erp_name
@@ -816,7 +915,7 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
 async function openManualMatchModal(tx: BankTransaction, onDone: () => void): Promise<void> {
   let titles: ErpTitleRow[];
   try {
-    titles = await listOpenTitlesNear(tx.account_id, tx.posted_on, 10);
+    titles = await listOpenTitlesNear(tx.account_id, tx.posted_on, 20);
   } catch (err) {
     toastError(friendlyError(err));
     return;
@@ -833,19 +932,19 @@ async function openManualMatchModal(tx: BankTransaction, onDone: () => void): Pr
     <div class="modal bank-import-modal" role="dialog" aria-modal="true">
       <div class="modal-header">
         <div>
-          <h3>Conciliar lançamento</h3>
+          <h3>Qual título do sistema é este lançamento?</h3>
           <p>${brDate(tx.posted_on)} · ${escapeHtml(tx.description)} ${tx.counterparty_name ? `· ${escapeHtml(tx.counterparty_name)}` : ""} · <strong>${formatBRL(tx.amount)}</strong></p>
         </div>
         <button type="button" class="modal-close" aria-label="Fechar">&times;</button>
       </div>
       <div class="modal-body">
         <input id="match-search" class="bank-match-search" type="search" placeholder="Filtrar títulos (nome, valor, documento)..." />
-        <p class="bank-match-hint">Títulos em aberto desta conta, de 10 dias antes a 10 dias depois. Marque os que formam este lançamento — a soma precisa bater exatamente.</p>
+        <p class="bank-match-hint">Abaixo estão os títulos do sistema desta conta que ainda não bateram com nada (20 dias antes e depois). Marque o título — ou os títulos, se o banco pagou vários de uma vez. Só dá para confirmar quando a soma for exatamente igual ao valor do banco.</p>
         <div id="match-list" class="bank-match-list"></div>
         <div class="bank-match-total" id="match-total"></div>
         <div class="modal-footer">
           <button type="button" class="btn-outline" id="match-cancel">Cancelar</button>
-          <button type="button" class="btn-primary" id="match-confirm" disabled>Conciliar</button>
+          <button type="button" class="btn-primary" id="match-confirm" disabled>Confirmar</button>
         </div>
       </div>
     </div>`;
@@ -884,7 +983,7 @@ async function openManualMatchModal(tx: BankTransaction, onDone: () => void): Pr
     const sum = titles.filter((t) => selected.has(t.id)).reduce((s, t) => s + Math.round(t.paid_amount * 100), 0);
     const diff = target - sum;
     totalEl.innerHTML = `Selecionado: <strong>${formatBRL(sum / 100)}</strong> de ${formatBRL(target / 100)} ${
-      selected.size === 0 ? "" : diff === 0 ? `<span class="badge badge-green">Bate ✓</span>` : `<span class="badge badge-orange">Falta ${formatBRL(diff / 100)}</span>`
+      selected.size === 0 ? `<span class="bk-muted">marque os títulos acima</span>` : diff === 0 ? `<span class="badge badge-green">✓ Bateu — pode confirmar</span>` : diff > 0 ? `<span class="badge badge-orange">Ainda faltam ${formatBRL(diff / 100)}</span>` : `<span class="badge badge-red">Passou ${formatBRL(-diff / 100)} do valor do banco</span>`
     }`;
     confirmBtn.disabled = selected.size === 0 || diff !== 0;
   }
@@ -897,7 +996,7 @@ async function openManualMatchModal(tx: BankTransaction, onDone: () => void): Pr
     confirmBtn.disabled = true;
     try {
       await reconcileTransaction(tx.id, [...selected]);
-      toastSuccess("Lançamento conciliado.");
+      toastSuccess("Pronto — o lançamento bateu com o sistema.");
       close();
       onDone();
     } catch (err) {
