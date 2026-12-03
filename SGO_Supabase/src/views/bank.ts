@@ -521,7 +521,7 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
     return `${e && e.code !== entity?.code ? `${e.code} · ` : ""}${a.nickname} · ${shortBank(a.bank_name, a.bank_code)}`;
   };
 
-  let filter: "TODOS" | "CONFERIR" | BankTransaction["status"] = "TODOS";
+  let filter: "TODOS" | "CONFERIR" | "ENTRADA" | BankTransaction["status"] = "TODOS";
   let search = "";
   let view: "BANCO" | "SISTEMA" = "BANCO";
 
@@ -570,9 +570,14 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
       balances.set(t.id, running === null ? null : Math.round(running * 100) / 100);
     }
 
+    // Only money that left the account needs a title — the team posts paid
+    // titles, never received ones — so an unmatched credit is just an
+    // "Entrada", not something to fix (0055 counts the same way).
+    const isOpenCredit = (t: BankTransaction) => t.status === "PENDENTE" && t.amount > 0;
     const counts = {
       TODOS: transactions.length,
-      PENDENTE: transactions.filter((t) => t.status === "PENDENTE").length,
+      PENDENTE: transactions.filter((t) => t.status === "PENDENTE" && !isOpenCredit(t)).length,
+      ENTRADA: transactions.filter(isOpenCredit).length,
       CONCILIADO: transactions.filter((t) => t.status === "CONCILIADO").length,
       TRANSFERENCIA: transactions.filter((t) => t.status === "TRANSFERENCIA").length,
       IGNORADO: transactions.filter((t) => t.status === "IGNORADO").length,
@@ -581,7 +586,14 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
     const term = search.trim().toLowerCase();
     const visible = transactions.filter(
       (t) =>
-        (filter === "TODOS" || (filter === "CONFERIR" ? personCheck.has(t.id) : t.status === filter)) &&
+        (filter === "TODOS" ||
+          (filter === "CONFERIR"
+            ? personCheck.has(t.id)
+            : filter === "ENTRADA"
+              ? isOpenCredit(t)
+              : filter === "PENDENTE"
+                ? t.status === "PENDENTE" && !isOpenCredit(t)
+                : t.status === filter)) &&
         (!term ||
           `${t.description} ${t.counterparty_name} ${t.counterparty_doc} ${t.amount.toFixed(2).replace(".", ",")} ${(titlesByTx.get(t.id) ?? []).map((x) => x.description).join(" ")}`
             .toLowerCase()
@@ -600,7 +612,7 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
     // Plain-language reading of every line: what happened, and — for
     // what didn't match — the most likely reason (bankMatching hints).
     const { lineHints, titleHints } = explainUnmatched(
-      transactions.filter((t) => t.status === "PENDENTE"),
+      transactions.filter((t) => t.status === "PENDENTE" && !isOpenCredit(t)),
       openTitles.map((t) => ({ ...t, account_id: t.account_id })),
       rules,
     );
@@ -678,6 +690,13 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
           title: "Transferência entre contas",
           text: `${pair ? `Dinheiro ${t.amount < 0 ? "enviado para" : "recebido de"} ${escapeHtml(accountName(pair.account_id))}. ` : ""}Não é despesa nem receita — só mudou de conta.${linked.length ? ` Também ligado a ${linked.length === 1 ? "1 título" : `${linked.length} títulos`} do sistema.${linkedToggle}` : ""}`,
         };
+      } else if (isOpenCredit(t)) {
+        v = {
+          tone: "info",
+          icon: ICON_IN,
+          title: "Entrada",
+          text: "Dinheiro que entrou na conta. Os recebimentos não são lançados no sistema, então não precisa conferir.",
+        };
       } else if (t.status === "IGNORADO") {
         v = { tone: "muted", icon: STATUS_ICON.IGNORADO, title: "Ignorado", text: `Marcado para não conciliar${t.note ? `: ${escapeHtml(t.note)}` : ""}.` };
       } else {
@@ -686,7 +705,9 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
       }
 
       const actions =
-        t.status === "PENDENTE"
+        isOpenCredit(t)
+          ? `<button type="button" class="bk-btn bk-btn-ghost" data-match="${t.id}">Ligar título</button>`
+          : t.status === "PENDENTE"
           ? `<button type="button" class="bk-btn bk-btn-primary" data-match="${t.id}">Escolher título</button><button type="button" class="bk-btn bk-btn-ghost" data-ignore="${t.id}">Ignorar</button>`
           : personCheck.has(t.id)
             ? `<button type="button" class="bk-btn bk-btn-primary" data-same-person="${t.id}">Está certo</button><button type="button" class="bk-btn bk-btn-danger" data-wrong-person="${t.id}">Pessoa errada</button><button type="button" class="bk-btn bk-btn-ghost" data-unmatch="${t.id}">Desfazer</button>`
@@ -698,7 +719,7 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
                 ? `<button type="button" class="bk-btn bk-btn-ghost" data-undo="${t.id}">Desfazer</button>`
                 : "";
       return `
-        <div class="bk-row bk-tone-${v.tone}${t.status === "PENDENTE" ? " bk-pendente" : ""}${personCheck.has(t.id) ? " bk-conferir" : ""}">
+        <div class="bk-row bk-tone-${v.tone}${t.status === "PENDENTE" && !isOpenCredit(t) ? " bk-pendente" : ""}${personCheck.has(t.id) ? " bk-conferir" : ""}">
           <span class="bk-icon" title="${escapeHtml(v.title)}">${v.icon}</span>
           <div class="bk-main">
             <div class="bk-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
@@ -815,6 +836,7 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
         <summary>Como ler esta tela</summary>
         <div class="bk-legend-grid">
           <div class="bk-tone-ok"><span class="bk-icon">${STATUS_ICON.CONCILIADO}</span><p><b>Bateu</b>O lançamento do banco foi encontrado no sistema com o mesmo valor. Não precisa fazer nada.</p></div>
+          <div class="bk-tone-info"><span class="bk-icon">${ICON_IN}</span><p><b>Entrada</b>Dinheiro que entrou na conta. Recebimentos não são lançados no sistema, então não precisam ser conferidos.</p></div>
           <div class="bk-tone-info"><span class="bk-icon">${STATUS_ICON.TRANSFERENCIA}</span><p><b>Transferência entre contas</b>Dinheiro que só passou de uma conta da empresa para outra. Não é despesa nem receita.</p></div>
           <div class="bk-tone-warn"><span class="bk-icon">${ICON_WARN}</span><p><b>Valor ou data diferente</b>Achamos algo parecido no sistema, mas o valor ou a data não bate. Confira qual dos dois está certo.</p></div>
           <div class="bk-tone-warn"><span class="bk-icon">${ICON_WARN}</span><p><b>Confira quem recebeu</b>O valor bateu, mas o nome no banco é outro. Diga se está certo (a mesma pessoa, a empresa dela, o fornecedor) ou se foi pago para a pessoa errada. O sistema lembra a resposta.</p></div>
@@ -838,11 +860,11 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
       <div class="bk-toolbar">
         <div class="bk-search">${ICON_SEARCH}<input id="tx-search" type="search" placeholder="Buscar nome, descrição, CNPJ, valor..." value="${escapeHtml(search)}" /></div>
         <div class="bk-chips">
-          ${(["TODOS", "PENDENTE", "CONFERIR", "CONCILIADO", "TRANSFERENCIA", "IGNORADO"] as const)
+          ${(["TODOS", "PENDENTE", "CONFERIR", "CONCILIADO", "ENTRADA", "TRANSFERENCIA", "IGNORADO"] as const)
             .filter((key) => key !== "CONFERIR" || counts.CONFERIR > 0 || filter === "CONFERIR")
             .map(
               (key) =>
-                `<button type="button" class="bk-chip bk-chip-${key.toLowerCase()}${filter === key ? " active" : ""}" data-filter="${key}">${key === "TODOS" ? "Todos" : key === "CONFERIR" ? "Conferir quem recebeu" : STATUS_PLURAL[key]} <b>${counts[key]}</b></button>`,
+                `<button type="button" class="bk-chip bk-chip-${key.toLowerCase()}${filter === key ? " active" : ""}" data-filter="${key}">${key === "TODOS" ? "Todos" : key === "CONFERIR" ? "Conferir quem recebeu" : key === "ENTRADA" ? "Entradas" : STATUS_PLURAL[key]} <b>${counts[key]}</b></button>`,
             )
             .join("")}
         </div>

@@ -3391,3 +3391,4 @@ body:has(#timer-dock-mount .timer-dock) .app-shell { padding-bottom:7rem }
 .bk-btn-danger:hover { background: #fdecec; }
 .bk-row.bk-conferir .bk-btn-ghost { opacity: 1; }
 .bank-rule-row { cursor: default; }
+.bk-chip-entrada::before { background: #5b8def; }
