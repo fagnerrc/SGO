@@ -3,7 +3,7 @@
 // goes through a SECURITY DEFINER RPC. File parsing lives in
 // bankParsers.ts (pure, no I/O).
 
-import { matchTitles, type MatchBankLine, type MatchTitle } from "./bankMatching";
+import { matchTitles, plainName, type MatchBankLine, type MatchTitle, type NameRule } from "./bankMatching";
 import type { ParsedStatement, StatementFormat } from "./bankParsers";
 import type { ParsedErpReport } from "./erpParsers";
 import { getClient, throwSupabaseError } from "./supabase";
@@ -285,6 +285,8 @@ export interface ErpImportResult {
   total_titles: number;
   inserted_titles: number;
   duplicate_titles: number;
+  // Already-imported titles whose name changed in the ERP since (0053).
+  updated_titles: number;
   total_amount: number;
   unmapped_accounts: string[];
 }
@@ -417,9 +419,11 @@ export async function runAutoMatch(start: string, end: string): Promise<{ reconc
     ),
   ]);
   const taken = new Set(linked.map((r) => r.bank_transaction_id));
+  const rules = await listNameRules();
   const links = matchTitles(
     lines.filter((l) => !taken.has(l.id)).map((l) => ({ ...l, amount: Number(l.amount) })),
     titles.map((t) => ({ ...t, paid_amount: Number(t.paid_amount) })),
+    rules,
   );
   if (links.length === 0) return { reconciled: 0, skipped: 0 };
   let reconciled = 0;
@@ -460,3 +464,25 @@ export const listBankAccess = () => callAction<BankAccessRow[]>("list_bank_modul
 
 export const setBankAccess = (profileId: string, granted: boolean) =>
   callAction<void>("set_bank_module_access", { p_profile_id: profileId, p_granted: granted });
+
+// ------------------------------------------------------------ name rules
+// "Same person" / "different people" decisions made on the screen (0054).
+
+export interface BankNameRule extends NameRule {
+  id: string;
+  created_at: string;
+}
+
+export async function listNameRules(): Promise<BankNameRule[]> {
+  const { data, error } = await getClient()
+    .from("bank_name_rules")
+    .select("id, erp_name, bank_name, same_person, created_at")
+    .order("erp_name");
+  if (error) throwSupabaseError(error);
+  return (data ?? []) as BankNameRule[];
+}
+
+export const saveNameRule = (erpName: string, bankName: string, samePerson: boolean) =>
+  callAction<BankNameRule>("save_bank_name_rule", { p_erp_name: plainName(erpName), p_bank_name: plainName(bankName), p_same_person: samePerson });
+
+export const deleteNameRule = (id: string) => callAction<void>("delete_bank_name_rule", { p_id: id });

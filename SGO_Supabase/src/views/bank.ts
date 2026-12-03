@@ -26,6 +26,9 @@ import {
   setTitleStatus,
   unreconcileTransaction,
   importErpTitles,
+  listNameRules,
+  saveNameRule,
+  deleteNameRule,
   listBankAccess,
   setBankAccess,
   setBankModulePassword,
@@ -33,6 +36,7 @@ import {
   unlockBankModule,
   type BankAccount,
   type BankAccessRow,
+  type BankNameRule,
   type BankAccountOverview,
   type BankModuleStatus,
   type BankStatementImport,
@@ -41,7 +45,7 @@ import {
   type ErpTitleRow,
   type FinEntity,
 } from "../lib/bank";
-import { explainUnmatched, type MatchHint } from "../lib/bankMatching";
+import { explainUnmatched, guessErpName, needsPersonCheck, plainName, type MatchHint } from "../lib/bankMatching";
 import { FORMAT_LABEL, accountMatches, parseStatementFile, type ParsedStatement } from "../lib/bankParsers";
 import type { ParsedErpReport } from "../lib/erpParsers";
 import { openFormModal } from "./modal";
@@ -517,7 +521,7 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
     return `${e && e.code !== entity?.code ? `${e.code} · ` : ""}${a.nickname} · ${shortBank(a.bank_name, a.bank_code)}`;
   };
 
-  let filter: "TODOS" | BankTransaction["status"] = "TODOS";
+  let filter: "TODOS" | "CONFERIR" | BankTransaction["status"] = "TODOS";
   let search = "";
   let view: "BANCO" | "SISTEMA" = "BANCO";
 
@@ -526,14 +530,17 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
     let overview: BankAccountOverview | undefined;
     let imports: BankStatementImport[];
     let monthTitles: ErpTitleRow[];
+    let rules: BankNameRule[];
     try {
-      const [tx, ov, im, mt] = await Promise.all([
+      const [tx, ov, im, mt, nr] = await Promise.all([
         listAccountTransactions(accountId, selectedMonth),
         getAccountsOverview(selectedMonth),
         listAccountImports(accountId),
         listAccountTitles(accountId, selectedMonth),
+        listNameRules(),
       ]);
       transactions = tx;
+      rules = nr;
       overview = ov.find((r) => r.account_id === accountId);
       imports = im;
       monthTitles = mt;
@@ -548,6 +555,11 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
     const titlesByTx = new Map<string, ErpTitleRow[]>();
     for (const t of linkedTitles) titlesByTx.set(t.bank_transaction_id!, [...(titlesByTx.get(t.bank_transaction_id!) ?? []), t]);
     const openTitles = monthTitles.filter((t) => t.status === "PENDENTE");
+    // Matched by amount, but the bank paid a name that shares nothing with
+    // the title's — someone has to say if it's the same person.
+    const personCheck = new Set(
+      transactions.filter((t) => t.status === "CONCILIADO" && needsPersonCheck(t, titlesByTx.get(t.id) ?? [], rules)).map((t) => t.id),
+    );
     const ignoredTitles = monthTitles.filter((t) => t.status === "IGNORADO");
 
     // Running balance follows the bank's own order, before any filtering.
@@ -564,11 +576,12 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
       CONCILIADO: transactions.filter((t) => t.status === "CONCILIADO").length,
       TRANSFERENCIA: transactions.filter((t) => t.status === "TRANSFERENCIA").length,
       IGNORADO: transactions.filter((t) => t.status === "IGNORADO").length,
+      CONFERIR: personCheck.size,
     };
     const term = search.trim().toLowerCase();
     const visible = transactions.filter(
       (t) =>
-        (filter === "TODOS" || t.status === filter) &&
+        (filter === "TODOS" || (filter === "CONFERIR" ? personCheck.has(t.id) : t.status === filter)) &&
         (!term ||
           `${t.description} ${t.counterparty_name} ${t.counterparty_doc} ${t.amount.toFixed(2).replace(".", ",")} ${(titlesByTx.get(t.id) ?? []).map((x) => x.description).join(" ")}`
             .toLowerCase()
@@ -589,12 +602,21 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
     const { lineHints, titleHints } = explainUnmatched(
       transactions.filter((t) => t.status === "PENDENTE"),
       openTitles.map((t) => ({ ...t, account_id: t.account_id })),
+      rules,
     );
     const short = (iso?: string) => (iso ? brDate(iso).slice(0, 5) : "");
 
     type Verdict = { tone: "ok" | "info" | "warn" | "bad" | "muted"; icon: string; title: string; text: string };
     const pendingVerdict = (t: BankTransaction, hint: MatchHint | undefined): Verdict => {
       const abs = Math.abs(t.amount);
+      if (hint?.kind === "PESSOA") {
+        return {
+          tone: "bad",
+          icon: ICON_X,
+          title: "Pessoa errada",
+          text: `O valor e a data batem com o título "${hint.otherName}", mas o banco pagou outra pessoa. Pagamento feito para a pessoa errada — confira com quem pagou.`,
+        };
+      }
       if (hint?.kind === "VALOR") {
         const other = hint.otherCount && hint.otherCount > 1 ? `${hint.otherCount} títulos desta pessoa que somam ${formatBRL(hint.otherAmount!)}` : `um título desta pessoa de ${formatBRL(hint.otherAmount!)}`;
         return {
@@ -633,7 +655,14 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
       const linkedToggle = linked.length ? ` <button type="button" class="bk-see" data-expand="${t.id}">ver ${linked.length === 1 ? "título" : "títulos"} ▾</button>` : "";
 
       let v: Verdict;
-      if (t.status === "CONCILIADO") {
+      if (t.status === "CONCILIADO" && personCheck.has(t.id)) {
+        v = {
+          tone: "warn",
+          icon: ICON_WARN,
+          title: "Valor bateu — confira quem recebeu",
+          text: `No sistema: ${escapeHtml(linked.map((x) => x.description || x.party).join(" + "))}. No banco, quem recebeu foi ${escapeHtml(t.counterparty_name)}. Está certo?${linkedToggle}`,
+        };
+      } else if (t.status === "CONCILIADO") {
         v = {
           tone: "ok",
           icon: STATUS_ICON.CONCILIADO,
@@ -659,6 +688,8 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
       const actions =
         t.status === "PENDENTE"
           ? `<button type="button" class="bk-btn bk-btn-primary" data-match="${t.id}">Escolher título</button><button type="button" class="bk-btn bk-btn-ghost" data-ignore="${t.id}">Ignorar</button>`
+          : personCheck.has(t.id)
+            ? `<button type="button" class="bk-btn bk-btn-primary" data-same-person="${t.id}">Está certo</button><button type="button" class="bk-btn bk-btn-danger" data-wrong-person="${t.id}">Pessoa errada</button><button type="button" class="bk-btn bk-btn-ghost" data-unmatch="${t.id}">Desfazer</button>`
           : linked.length
             ? `<button type="button" class="bk-btn bk-btn-ghost" data-unmatch="${t.id}">Desfazer</button>`
             : t.status === "TRANSFERENCIA"
@@ -667,7 +698,7 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
                 ? `<button type="button" class="bk-btn bk-btn-ghost" data-undo="${t.id}">Desfazer</button>`
                 : "";
       return `
-        <div class="bk-row bk-tone-${v.tone}${t.status === "PENDENTE" ? " bk-pendente" : ""}">
+        <div class="bk-row bk-tone-${v.tone}${t.status === "PENDENTE" ? " bk-pendente" : ""}${personCheck.has(t.id) ? " bk-conferir" : ""}">
           <span class="bk-icon" title="${escapeHtml(v.title)}">${v.icon}</span>
           <div class="bk-main">
             <div class="bk-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
@@ -696,7 +727,14 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
     const titleRow = (t: ErpTitleRow) => {
       const hint = titleHints.get(t.id);
       let v: Verdict;
-      if (hint?.kind === "VALOR") {
+      if (hint?.kind === "PESSOA") {
+        v = {
+          tone: "bad",
+          icon: ICON_X,
+          title: "Pessoa errada",
+          text: `O banco pagou ${formatBRL(hint.otherAmount!)} no dia ${short(hint.otherDate)} para ${hint.otherName}, que não é a pessoa deste título. Pagamento feito para a pessoa errada.`,
+        };
+      } else if (hint?.kind === "VALOR") {
         const sum = Math.round(((hint.otherAmount ?? 0) + (hint.difference ?? 0)) * 100) / 100;
         v = {
           tone: "warn",
@@ -740,7 +778,10 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
           <h1>${escapeHtml(account.nickname)} <span class="bank-chip">${escapeHtml(shortBank(account.bank_name, account.bank_code))}</span></h1>
           <p>Ag ${escapeHtml(account.agency)} · CC ${escapeHtml(account.account_number)} · no sistema: <strong>${escapeHtml(account.erp_name ?? "não definido")}</strong> <button type="button" id="erp-name-btn" class="link-button">alterar</button></p>
         </div>
-        <button type="button" id="import-btn" class="btn-primary bk-import">${ICON_UPLOAD} Importar extrato</button>
+        <div class="bk-header-actions">
+          <button type="button" id="rules-btn" class="btn-outline">Nomes (${rules.length})</button>
+          <button type="button" id="import-btn" class="btn-primary bk-import">${ICON_UPLOAD} Importar extrato</button>
+        </div>
       </header>
 
       <section class="bk-summary card">
@@ -761,7 +802,7 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
           </div>
         </div>
         <div class="bk-progress-wrap">
-          <div class="bk-progress-label"><strong>${counts.TODOS - counts.PENDENTE} de ${counts.TODOS} lançamentos resolvidos (${percent}%)</strong> <span>${counts.PENDENTE ? `${counts.PENDENTE} ${counts.PENDENTE === 1 ? "precisa" : "precisam"} de atenção` : "nada pendente ✓"}</span></div>
+          <div class="bk-progress-label"><strong>${counts.TODOS - counts.PENDENTE} de ${counts.TODOS} lançamentos resolvidos (${percent}%)</strong> <span>${counts.PENDENTE ? `${counts.PENDENTE} ${counts.PENDENTE === 1 ? "precisa" : "precisam"} de atenção` : "nada pendente ✓"}${counts.CONFERIR ? ` · ${counts.CONFERIR} para conferir quem recebeu` : ""}</span></div>
           <div class="bk-progress">
             <i class="bk-seg-conciliado" style="width:${counts.TODOS ? (counts.CONCILIADO / counts.TODOS) * 100 : 0}%"></i>
             <i class="bk-seg-transferencia" style="width:${counts.TODOS ? (counts.TRANSFERENCIA / counts.TODOS) * 100 : 0}%"></i>
@@ -776,7 +817,8 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
           <div class="bk-tone-ok"><span class="bk-icon">${STATUS_ICON.CONCILIADO}</span><p><b>Bateu</b>O lançamento do banco foi encontrado no sistema com o mesmo valor. Não precisa fazer nada.</p></div>
           <div class="bk-tone-info"><span class="bk-icon">${STATUS_ICON.TRANSFERENCIA}</span><p><b>Transferência entre contas</b>Dinheiro que só passou de uma conta da empresa para outra. Não é despesa nem receita.</p></div>
           <div class="bk-tone-warn"><span class="bk-icon">${ICON_WARN}</span><p><b>Valor ou data diferente</b>Achamos algo parecido no sistema, mas o valor ou a data não bate. Confira qual dos dois está certo.</p></div>
-          <div class="bk-tone-bad"><span class="bk-icon">${ICON_X}</span><p><b>Não encontrado</b>Está no banco e não no sistema (ou o contrário). Precisa ser lançado, corrigido ou ignorado.</p></div>
+          <div class="bk-tone-warn"><span class="bk-icon">${ICON_WARN}</span><p><b>Confira quem recebeu</b>O valor bateu, mas o nome no banco é outro. Diga se está certo (a mesma pessoa, a empresa dela, o fornecedor) ou se foi pago para a pessoa errada. O sistema lembra a resposta.</p></div>
+          <div class="bk-tone-bad"><span class="bk-icon">${ICON_X}</span><p><b>Não encontrado / pessoa errada</b>Está no banco e não no sistema (ou o contrário), ou foi pago para outra pessoa. Precisa ser lançado, corrigido ou ignorado.</p></div>
         </div>
       </details>
 
@@ -796,10 +838,11 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
       <div class="bk-toolbar">
         <div class="bk-search">${ICON_SEARCH}<input id="tx-search" type="search" placeholder="Buscar nome, descrição, CNPJ, valor..." value="${escapeHtml(search)}" /></div>
         <div class="bk-chips">
-          ${(["TODOS", "PENDENTE", "CONCILIADO", "TRANSFERENCIA", "IGNORADO"] as const)
+          ${(["TODOS", "PENDENTE", "CONFERIR", "CONCILIADO", "TRANSFERENCIA", "IGNORADO"] as const)
+            .filter((key) => key !== "CONFERIR" || counts.CONFERIR > 0 || filter === "CONFERIR")
             .map(
               (key) =>
-                `<button type="button" class="bk-chip bk-chip-${key.toLowerCase()}${filter === key ? " active" : ""}" data-filter="${key}">${key === "TODOS" ? "Todos" : STATUS_PLURAL[key]} <b>${counts[key]}</b></button>`,
+                `<button type="button" class="bk-chip bk-chip-${key.toLowerCase()}${filter === key ? " active" : ""}" data-filter="${key}">${key === "TODOS" ? "Todos" : key === "CONFERIR" ? "Conferir quem recebeu" : STATUS_PLURAL[key]} <b>${counts[key]}</b></button>`,
             )
             .join("")}
         </div>
@@ -933,6 +976,16 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
     });
     act("[data-undo]", (id) => setTransactionStatus(id, "PENDENTE"));
     act("[data-unmatch]", (id) => unreconcileTransaction(id));
+    act("[data-same-person]", async (id) => {
+      const tx = transactions.find((t) => t.id === id)!;
+      if (await openNameRuleModal(tx, titlesByTx.get(id) ?? [], true)) toastSuccess("Pronto — o sistema vai lembrar e não pergunta mais.");
+    });
+    act("[data-wrong-person]", async (id) => {
+      const tx = transactions.find((t) => t.id === id)!;
+      if (!(await openNameRuleModal(tx, titlesByTx.get(id) ?? [], false))) return;
+      await unreconcileTransaction(id);
+      toastSuccess("Marcado como pessoa errada. O lançamento voltou para pendente.");
+    });
     act("[data-ignore-title]", async (id) => {
       const values = await openFormModal({
         title: "Ignorar título do sistema",
@@ -966,9 +1019,96 @@ export async function renderBankAccount(root: HTMLElement, accountId: string, on
       }
     });
     shell.querySelector("#import-btn")!.addEventListener("click", () => void openImportModal(() => void renderPage()));
+    shell.querySelector("#rules-btn")!.addEventListener("click", () => void openNameRulesModal(() => void renderPage()));
   }
 
   await renderPage();
+}
+
+// ============================================================ name rules
+
+// Asks for the two names (pre-filled with a guess) and saves the rule.
+// Returns false when cancelled.
+async function openNameRuleModal(tx: BankTransaction, linked: ErpTitleRow[], samePerson: boolean): Promise<boolean> {
+  const titleText = linked.map((x) => x.description || x.party).join(" + ");
+  const bankGuess = plainName(tx.counterparty_name)
+    .replace(/ (LTDA|ME|EPP|EIRELI|SA)$/, "")
+    .trim();
+  const values = await openFormModal({
+    title: samePerson ? "Está certo — lembrar" : "Pago para a pessoa errada",
+    description: samePerson
+      ? `Título: ${titleText}. Banco: ${tx.counterparty_name}. Daqui em diante, quando o título tiver o nome abaixo e o banco mostrar o outro, o sistema entende que está certo (a mesma pessoa, a empresa dela ou o fornecedor) e para de perguntar. Deixe no nome do título só a parte que identifica (ex.: CLAUDIA), para valer para todos os títulos dela.`
+      : `Título: ${titleText}. Banco: ${tx.counterparty_name}. O lançamento volta para pendente e aparece como "Pessoa errada". O sistema nunca mais liga esses dois nomes sozinho.`,
+    fields: [
+      { name: "erp", label: "Nome no título (sistema)", defaultValue: guessErpName(linked[0]?.description || linked[0]?.party || ""), required: true },
+      { name: "bank", label: "Nome no banco", defaultValue: bankGuess, required: true },
+    ],
+    confirmLabel: samePerson ? "Salvar" : "Marcar pessoa errada",
+  });
+  if (!values) return false;
+  await saveNameRule(values.erp, values.bank, samePerson);
+  return true;
+}
+
+async function openNameRulesModal(onChange: () => void): Promise<void> {
+  let rules: BankNameRule[];
+  try {
+    rules = await listNameRules();
+  } catch (err) {
+    toastError(friendlyError(err));
+    return;
+  }
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay open";
+  const draw = () => {
+    overlay.innerHTML = `
+    <div class="modal bank-import-modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <div>
+          <h3>Nomes lembrados</h3>
+          <p>Respostas dadas em "Confira quem recebeu". Apague uma para o sistema voltar a perguntar.</p>
+        </div>
+        <button type="button" class="modal-close" aria-label="Fechar">&times;</button>
+      </div>
+      <div class="modal-body">
+        ${
+          rules.length === 0
+            ? `<p class="bank-empty">Nenhum nome lembrado ainda. Eles aparecem aqui quando você responde "Está certo" ou "Pessoa errada" num lançamento.</p>`
+            : `<div class="bank-access-list">${rules
+                .map(
+                  (r) => `
+            <div class="bank-access-row bank-rule-row">
+              <span><strong>${escapeHtml(r.erp_name)} ${r.same_person ? "=" : "≠"} ${escapeHtml(r.bank_name)}</strong><small>${r.same_person ? "está certo (mesmo favorecido)" : "pessoas diferentes — pagamento errado"}</small></span>
+              <button type="button" class="link-button" data-delete-rule="${r.id}">Apagar</button>
+            </div>`,
+                )
+                .join("")}</div>`
+        }
+        <div class="modal-footer"><button type="button" class="btn-primary" id="rules-close">Fechar</button></div>
+      </div>
+    </div>`;
+    overlay.querySelector(".modal-close")!.addEventListener("click", close);
+    overlay.querySelector("#rules-close")!.addEventListener("click", close);
+    overlay.querySelectorAll<HTMLButtonElement>("[data-delete-rule]").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        try {
+          await deleteNameRule(btn.dataset.deleteRule!);
+          rules = rules.filter((r) => r.id !== btn.dataset.deleteRule);
+          changed = true;
+          draw();
+        } catch (err) {
+          toastError(friendlyError(err));
+        }
+      }),
+    );
+  };
+  let changed = false;
+  const close = () => {
+    overlay.remove();
+    if (changed) onChange();
+  };
+  draw();
+  document.body.appendChild(overlay);
 }
 
 // ======================================================= manual matching
@@ -1403,7 +1543,7 @@ async function openErpImportModal(onDone: () => void): Promise<void> {
       ${
         result
           ? `<div class="bank-erp-result">
-              <strong>${result.inserted_titles} títulos importados</strong>${result.duplicate_titles ? ` · ${result.duplicate_titles} já existiam` : ""}
+              <strong>${result.inserted_titles} títulos importados</strong>${result.duplicate_titles ? ` · ${result.duplicate_titles} já existiam` : ""}${result.updated_titles ? ` · ${result.updated_titles} com nome corrigido` : ""}
               · <strong>${result.reconciled} lançamentos do banco conciliados automaticamente</strong>
             </div>`
           : issues.length

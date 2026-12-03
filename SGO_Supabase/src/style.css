@@ -3383,3 +3383,11 @@ body:has(#timer-dock-mount .timer-dock) .app-shell { padding-bottom:7rem }
 .bank-access-row em { color: var(--muted); font-size: 0.74rem; font-style: normal; }
 .bank-access-row input { width: 18px; height: 18px; accent-color: var(--primary); }
 .bank-access-row.is-role { background: var(--surface-strong); cursor: default; }
+
+/* "Confira a pessoa" — matched by amount, name differs (bankMatching.needsPersonCheck) */
+.bk-header-actions { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+.bk-chip-conferir::before { background: #e0b100; }
+.bk-btn-danger { border: 1px solid #e5484d; background: transparent; color: #c62a2f; }
+.bk-btn-danger:hover { background: #fdecec; }
+.bk-row.bk-conferir .bk-btn-ghost { opacity: 1; }
+.bank-rule-row { cursor: default; }
